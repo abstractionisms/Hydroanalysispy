@@ -145,7 +145,7 @@ def summarize_flow_context(df: pd.DataFrame | None) -> list[InsightCard]:
     ]
 
 
-def summarize_recommendations(has_stage: bool, has_climate: bool, record_years: float) -> list[InsightCard]:
+def summarize_recommendations(has_stage: bool, record_years: float) -> list[InsightCard]:
     """Recommend next analysis actions based on available data."""
     cards = [
         InsightCard(
@@ -159,32 +159,18 @@ def summarize_recommendations(has_stage: bool, has_climate: bool, record_years: 
             ),
         )
     ]
-    if has_climate:
-        cards.append(
-            InsightCard(
-                "Climate Link",
-                "Use SPI",
-                "Climate data is available, so precipitation and drought context are worth reviewing.",
-                "ready",
-                help=(
-                    "SPI tracks meteorological drought; SRI tracks runoff drought. "
-                    "Open Indicators in the Plots workspace, then turn on precipitation SPI."
-                ),
-            )
+    cards.append(
+        InsightCard(
+            "Climate Link",
+            "Use SPI",
+            "Compare rain and snow over the basin with the river's response.",
+            "ready",
+            help=(
+                "SPI tracks rainfall drought; SRI tracks runoff drought. "
+                "Open Indicators in the Plots workspace, then turn on precipitation SPI."
+            ),
         )
-    else:
-        cards.append(
-            InsightCard(
-                "Climate Link",
-                "Limited",
-                "Climate-linked plots may be incomplete until weather data can be merged.",
-                "limited",
-                help=(
-                    "No reliable precip/temp merge for this period. SPI may still fetch "
-                    "Open-Meteo, but co-plotted climate overlays will be thin."
-                ),
-            )
-        )
+    )
     if has_stage:
         cards.append(
             InsightCard(
@@ -317,7 +303,7 @@ def summarize_climate_merged(df_merged: pd.DataFrame | None) -> str:
     if df_merged is None or df_merged.empty:
         return (
             "**Climate:** no merged temperature/precipitation for this site and period "
-            "(Open-Meteo/Meteostat may still work for SPI separately)."
+            "(SPI loads its own, longer climate period)."
         )
 
     parts = []
@@ -373,7 +359,8 @@ def summarize_rating_curve(df_q: pd.DataFrame | None) -> str:
     return (
         f"**Stage–discharge rating:** best model is `{fit['equation']}` "
         f"with **R²={r2:.3f}** ({quality} fit, n={fit['n_points']:,}).{note} "
-        "Points often show seasonal loops (rising vs falling limb / vegetation / ice)."
+        "Daily flow is usually calculated from stage, so a good fit does not test the rating. "
+        "The Rating view compares it with flows measured by hand where USGS publishes them."
     )
 
 
@@ -831,7 +818,7 @@ def dynamic_metric_relevance(
             or profile.get("climate", {}).get("has_temp")
             else (
                 "Climate is not merged into discharge for this period; "
-                "SPI may still run via Open-Meteo, but co-plotted climate metrics are limited."
+                "SPI loads its own climate period, under Indicators."
             )
         ),
     }

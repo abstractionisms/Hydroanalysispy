@@ -16,38 +16,33 @@ Or from Python:
 
 import argparse
 from datetime import datetime
-from typing import Dict, List, Any
+from typing import Dict, Any
 import pandas as pd
 
+from hydrology.core import columns
 from hydrology.core.logging_setup import setup_logging
 from hydrology.core.config import load_config
-from hydrology.data.usgs import fetch_waterml_data
-from hydrology.data.climate import fetch_climate_data
+from hydrology.data.records import load_daily_values
+from hydrology.data.climate import load_climate
 from hydrology.visualization import create_multi_plot, PlotLayout
-from hydrology.analysis.trends import calculate_annual_means
 from hydrology.core.timezone import ensure_utc
 from hydrology.core.parameters import DEFAULT_DISCHARGE_CODE
 
 logger = setup_logging(__name__, 'analyze_sites.log')
 
 
-def parse_waterml_for_discharge(waterml_content, site_id):
-    """Parse WaterML and filter for positive discharge values."""
-    from hydrology.data.usgs import parse_waterml
+def load_discharge(site_id, param_cd, start_date, end_date):
+    """Fetch daily discharge values, warning about any gaps in the download."""
+    if end_date.lower() == 'today':
+        end_date = datetime.now().strftime('%Y-%m-%d')
+    result = load_daily_values(site_id, start_date, end_date, param_cd)
+    for start, end in result.failed_ranges:
+        logger.warning(f"Discharge missing for {site_id}: {start} to {end} failed to download")
 
-    if not waterml_content:
-        logger.warning(f"No content to parse: {site_id}")
-        return None
-
-    df = parse_waterml(waterml_content)
-    if df is None or df.empty:
-        return None
-
-    df = df.rename(columns={'value': 'Discharge_cfs'})
-    df = df[df['Discharge_cfs'] > 0]  # For log scale
+    df = result.data.rename(columns={'value': columns.DISCHARGE})
 
     if df.empty:
-        logger.warning(f"No positive discharge values: {site_id}")
+        logger.warning(f"No discharge values: {site_id}")
         return None
 
     logger.info(f"Discharge data: {site_id} ({len(df)} values)")
@@ -58,7 +53,6 @@ def analyze_correlation(df_merged):
     """Calculate correlation matrix and p-values."""
     from scipy import stats
     from itertools import combinations
-    import numpy as np
 
     logger.info("Performing correlation analysis...")
     results = {'corr_matrix': None, 'p_values': {}, 'lagged_precip_corr': None, 'lagged_precip_p': None}
@@ -141,15 +135,12 @@ def process_site(site_config: Dict[str, Any], analysis_config: Dict[str, Any]) -
 
     # Fetch discharge data
     logger.info(f"Fetching discharge data: {site_id}")
-    discharge_wml = fetch_waterml_data(site_id, param_cd, start_date, end_date)
-    df_q = parse_waterml_for_discharge(discharge_wml, site_id) if discharge_wml else None
+    df_q = load_discharge(site_id, param_cd, start_date, end_date)
 
     # Fetch climate data
     logger.info(f"Fetching climate data: {site_id}")
-    start_dt = datetime.strptime(start_date, '%Y-%m-%d')
-    end_dt = datetime.now() if end_date.lower() == 'today' else datetime.strptime(end_date, '%Y-%m-%d')
-    df_climate = fetch_climate_data(latitude, longitude, start_dt, end_dt,
-                                   include_temp=True, include_precip=True)
+    end_day = datetime.now().strftime('%Y-%m-%d') if end_date.lower() == 'today' else end_date
+    df_climate = load_climate(site_id, latitude, longitude, start_date, end_day).data
 
     # Merge data
     df_merged = None

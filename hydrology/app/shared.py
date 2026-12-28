@@ -14,35 +14,27 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 import streamlit as st
 import pandas as pd
 import numpy as np
-from datetime import datetime, date, timedelta
+from datetime import date
 import matplotlib.pyplot as plt
 import io
 
-from hydrology.core import DEFAULT_DISCHARGE_CODE
-from hydrology.data.inventory import load_inventory, get_site_info
+from hydrology.core import columns
+from hydrology.data.basins import area_km2, basin_outline, dams_in_basin, upstream_rivers
+from hydrology.data.gages import find_gage, gage_label, load_gages
 from hydrology.data.usgs import (
-    fetch_waterml_data, parse_waterml, fetch_daily_values, fetch_stage_data,
-    fetch_instantaneous_values, DEFAULT_PARAM_DISCHARGE, DEFAULT_PARAM_STAGE,
+    fetch_instantaneous_values, DEFAULT_PARAM_DISCHARGE,
     fetch_current_conditions, fetch_daily_percentiles, classify_condition
 )
-from hydrology.data.climate import (
-    fetch_climate_data,
-    fetch_nearest_station_info,
-    fetch_open_meteo_climate,
-)
-from hydrology.visualization.plots import AVAILABLE_PLOTS
+from hydrology.data.usgs_api import KEY_VARIABLE
+from hydrology.data.climate import climate_area, load_climate, merge_discharge_climate
+from hydrology.data.snow import SNOW_WATER, describe_stations, load_snow, stations_for_gage
+from hydrology.data.records import is_ecology, load_annual_peaks, load_daily_values, load_station
+from hydrology.visualization import palette
+from hydrology.visualization.plots import AVAILABLE_PLOTS, PLOTS
 from hydrology.scripts.analyze_sites import analyze_correlation
 from hydrology.core.logging_setup import get_logger
 from hydrology.core.timezone import ensure_utc
-from hydrology.app.plot_config import (
-    multi_plot_selector, single_plot_selector,
-    CLIMATE_PLOTS, DISCHARGE_PLOTS, STAGE_PLOTS, REACH_PLOTS,
-    get_display_name
-)
-from hydrology.app.styles import (
-    apply_custom_css, render_site_header, render_availability_badges,
-    render_metric_cards, render_footer
-)
+from hydrology.app.state import DEFAULT_GAGE, GAGE_KEY, current_gage
 
 logger = get_logger(__name__)
 
@@ -51,238 +43,77 @@ logger = get_logger(__name__)
 # CACHED DATA FUNCTIONS
 # =============================================================================
 
-@st.cache_data(ttl=86400)
-def get_inventory():
-    """Load and cache inventory data."""
-    return load_inventory()
-
-
-
-
-@st.cache_data(ttl=3600, show_spinner="Loading site conditions...")
-def get_site_conditions(site_ids: list) -> dict:
-    """Fetch and classify current streamflow conditions for all sites."""
-    details = get_site_condition_details(site_ids)
-    return {
-        sid: values["percentile"]
-        for sid, values in details.items()
-        if values.get("percentile") is not None
-    }
-
-
-@st.cache_data(ttl=3600, show_spinner="Loading site condition details...")
-def get_site_condition_details(site_ids: list) -> dict:
-    """Fetch current flow plus condition metadata for map hovers and popups."""
-    current = fetch_current_conditions(site_ids)
-    percentiles = fetch_daily_percentiles(site_ids)
-    details = {}
-
-    for sid in site_ids:
-        flow = current.get(sid)
-        pcts = percentiles.get(sid)
-        if flow is None:
-            continue
-        percentile = classify_condition(flow, pcts) if pcts else None
-        details[sid] = {
-            "flow_cfs": flow,
-            "percentile": percentile,
-            "source": "USGS seasonal percentile" if percentile is not None else "USGS live flow",
-        }
-
-    if details and not any(v.get("percentile") is not None for v in details.values()):
-        sorted_flows = sorted(
-            ((sid, values["flow_cfs"]) for sid, values in details.items()),
-            key=lambda item: item[1],
-        )
-        total = len(sorted_flows)
-        for rank, (sid, _flow) in enumerate(sorted_flows):
-            details[sid]["percentile"] = 100.0 * rank / max(total - 1, 1)
-            details[sid]["source"] = "Relative live-flow rank among mapped sites"
-
-    return details
-
-
-def build_site_summary(site_id: str, site_info: dict, condition: dict | None = None) -> dict:
-    """Build display-ready selected-site summary data."""
-    from hydrology.visualization.map_utils import get_condition_label
-
-    condition = condition or {}
-    desc = site_info.get("description") or site_id
-    lat = site_info.get("latitude")
-    lon = site_info.get("longitude")
-    subtitle = f"USGS {site_id}"
-    if lat is not None and lon is not None:
-        subtitle = f"{subtitle} | {float(lat):.4f}, {float(lon):.4f}"
-
-    chips = []
-    pctile = condition.get("percentile")
-    if pctile is not None:
-        chips.append({"label": get_condition_label(pctile), "state": "ready"})
-
-    return {
-        "title": desc,
-        "subtitle": subtitle,
-        "chips": chips,
-    }
-
-
-@st.cache_data(ttl=86400)
-def get_cached_site_info(site_id: str):
-    """Get site info from inventory."""
-    return get_site_info(site_id)
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_gages() -> pd.DataFrame:
+    """Every USGS and Ecology gage the app offers."""
+    return load_gages()
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def get_weather_station_info(lat: float, lon: float):
-    """Get nearest weather station info."""
+def get_basin_shapes(site_id: str, lat: float, lon: float) -> dict:
+    """Outline, rivers, and dams upstream of a gage, with a note for the reader."""
+    outline, rivers, dams, note = None, [], [], ""
     try:
-        return fetch_nearest_station_info(lat, lon)
+        outline = basin_outline(site_id, lat, lon)
+        rivers = upstream_rivers(site_id, lat, lon) if outline is not None else []
+        dams = dams_in_basin(outline) if outline is not None else []
     except Exception as e:
-        logger.warning(f"Weather station lookup failed for ({lat}, {lon}): {e}")
-        return None
+        logger.warning(f"Basin layers incomplete for {site_id}: {e}")
+        note = " Some layers did not load."
+    if outline is None:
+        note = "No reliable basin outline was found for this gage." + note
+    else:
+        note = f"Upstream basin {area_km2(outline):,.0f} km², {len(dams):,} dams.{note}"
+    return {"outline": outline, "rivers": rivers, "dams": dams, "note": note}
 
 
-def extract_site_id(site_string: str) -> str:
+@st.cache_data(ttl=86400, show_spinner=False)
+def _seasonal_thresholds(site_ids: tuple, month_day: str) -> dict:
+    """Percentile flows for one day of the year. They change once a day."""
+    return fetch_daily_percentiles(list(site_ids), month_day)
+
+
+@st.cache_data(ttl=3600, show_spinner="Loading live flow for the map...")
+def get_site_condition_details(site_ids: list) -> dict:
     """
-    Safely extract site ID from selection string like "12345678 - Site Description".
-    Returns the site ID or None if extraction fails.
-    """
-    if not site_string:
-        return None
-    parts = site_string.split(" - ", 1)
-    if parts and parts[0].strip():
-        return parts[0].strip()
-    return None
+    Latest flow of each gage and how it ranks for the season.
 
-
-@st.cache_data(ttl=43200, show_spinner=False)
-def get_parameter_availability(site_id: str) -> dict:
+    A gage without a USGS comparison has percentile None. It is never ranked
+    against other gages, which would only show which rivers are big.
     """
-    Get exact availability dates for all parameters at a site using USGS series catalog.
-    Returns dict mapping param_cd to {'begin_date': str, 'end_date': str, 'count': int}.
-    """
-    import requests
-
-    url = "https://waterservices.usgs.gov/nwis/site/"
-    params = {
-        "format": "rdb",
-        "sites": site_id,
-        "seriesCatalogOutput": "true",
-        "outputDataTypeCd": "dv",
+    current = fetch_current_conditions(site_ids)
+    thresholds = _seasonal_thresholds(tuple(site_ids), date.today().strftime("%m-%d"))
+    return {
+        site: {"flow_cfs": flow,
+               "percentile": classify_condition(flow, thresholds[site]) if site in thresholds else None}
+        for site, flow in current.items()
     }
 
-    try:
-        response = requests.get(url, params=params, timeout=15)
-        if response.status_code != 200:
-            return {}
 
-        lines = response.text.strip().split('\n')
-        data_lines = [l for l in lines if not l.startswith('#') and l.strip()]
+def seasonal_thresholds(site_id: str, history: pd.DataFrame, today: date) -> dict:
+    """
+    Flows that mark dry and wet for this time of year: p10, p25, p50, p75, p90.
 
-        if len(data_lines) < 2:
-            return {}
-
-        header = data_lines[0].split('\t')
-        try:
-            parm_idx = header.index('parm_cd')
-            begin_idx = header.index('begin_date')
-            end_idx = header.index('end_date')
-            count_idx = header.index('count_nu')
-        except ValueError:
-            return {}
-
-        result = {}
-        for line in data_lines[2:]:
-            cols = line.split('\t')
-            if len(cols) > max(parm_idx, begin_idx, end_idx, count_idx):
-                parm_cd = cols[parm_idx]
-                begin_date = cols[begin_idx]
-                end_date = cols[end_idx]
-                count = cols[count_idx]
-
-                if parm_cd not in result or int(count or 0) > result[parm_cd].get('count', 0):
-                    result[parm_cd] = {
-                        'begin_date': begin_date,
-                        'end_date': end_date,
-                        'count': int(count) if count else 0
-                    }
-
-        return result
-
-    except Exception as e:
-        logger.warning(f"Failed to get parameter availability for {site_id}: {e}")
+    USGS publishes them from the full record. Otherwise they come from the days
+    within two weeks of today in ``history``.
+    """
+    if not is_ecology(site_id):
+        published = _seasonal_thresholds((site_id,), today.strftime("%m-%d")).get(site_id)
+        if published:
+            return published
+    if history is None or history.empty:
         return {}
+    apart = abs(history.index.dayofyear - today.timetuple().tm_yday)
+    nearby = history.loc[np.minimum(apart, 365 - apart) <= 15, columns.DISCHARGE].dropna()
+    if len(nearby) < 60:
+        return {}
+    return {f"p{p}": float(nearby.quantile(p / 100)) for p in (10, 25, 50, 75, 90)}
 
 
-@st.cache_data(ttl=43200, show_spinner=False)
-def find_availability_windows(site_id: str, param_cd: str, check_iv: bool = False):
-    """
-    Find data availability for a parameter using USGS series catalog.
-    Returns list of (start_year, end_year) tuples.
-    """
-    import requests
-
-    current_year = date.today().year
-    param_info = get_parameter_availability(site_id)
-
-    if param_cd in param_info:
-        info = param_info[param_cd]
-        begin_date = info.get('begin_date', '')
-        end_date = info.get('end_date', '')
-
-        if begin_date:
-            try:
-                start_year = int(begin_date[:4])
-                if end_date:
-                    end_year = int(end_date[:4])
-                    if end_year >= current_year - 1:
-                        return [(start_year, "present")]
-                    else:
-                        return [(start_year, end_year)]
-                else:
-                    return [(start_year, "present")]
-            except (ValueError, TypeError):
-                pass
-
-    if check_iv:
-        try:
-            url = "https://waterservices.usgs.gov/nwis/iv/"
-            params = {
-                "format": "json",
-                "sites": site_id,
-                "parameterCd": param_cd,
-                "startDT": f"{current_year - 1}-01-01",
-                "endDT": date.today().isoformat(),
-            }
-            response = requests.get(url, params=params, timeout=15)
-            if response.status_code == 200:
-                json_data = response.json()
-                time_series = json_data.get('value', {}).get('timeSeries', [])
-                if time_series:
-                    values = time_series[0].get('values', [{}])[0].get('value', [])
-                    if values:
-                        return [(current_year - 1, "present")]
-        except Exception:
-            pass
-
-    return None
-
-
-def format_availability_windows(windows: list) -> str:
-    """Format availability windows as readable string."""
-    if not windows:
-        return "not available"
-
-    parts = []
-    for start, end in windows:
-        if end == "present":
-            parts.append(f"{start}-present")
-        elif start == end:
-            parts.append(str(start))
-        else:
-            parts.append(f"{start}-{end}")
-
-    return ", ".join(parts)
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_cached_site_info(site_id: str):
+    """One gage from the shared list as a dict, or None."""
+    return find_gage(site_id, get_gages())
 
 
 def analyze_data_coverage(df: pd.DataFrame, start_date: str, end_date: str):
@@ -349,545 +180,209 @@ def analyze_data_coverage(df: pd.DataFrame, start_date: str, end_date: str):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
+def fetch_discharge_result(site_id: str, param_cd: str, start_str: str, end_str: str):
+    """Fetch daily mean discharge and any date ranges that failed to load.
+
+    Zero (dry) and negative (tidal) days are real measurements and are kept.
+    Calculations that need a logarithm leave them out themselves.
+    """
+    result = load_daily_values(site_id, start_str, end_str, param_cd)
+    df = result.data[['value']].rename(columns={'value': columns.DISCHARGE})
+    return (None if df.empty else df), result.failed_ranges
+
+
 def fetch_discharge_data(site_id: str, param_cd: str, start_str: str, end_str: str):
-    """Fetch and parse discharge data - cached."""
-    waterml = fetch_waterml_data(site_id, param_cd, start_str, end_str)
-    if not waterml:
-        return None
-
-    df = parse_waterml(waterml)
-    if df is None or df.empty:
-        return None
-
-    df = df.rename(columns={'value': 'Discharge_cfs'})
-    df = df[df['Discharge_cfs'] > 0]
-    return df
+    """Fetch daily mean discharge, or None when there is none."""
+    return fetch_discharge_result(site_id, param_cd, start_str, end_str)[0]
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_climate_cached_result(
-    lat: float,
-    lon: float,
-    start_str: str,
-    end_str: str,
-    site_id: str | None = None,
-    include_temp: bool = True,
-    include_precip: bool = True,
-):
-    """Fetch normalized climate data with source metadata.
+def fetch_station(station_id: str, start_str: str, end_str: str):
+    """Daily record of a USGS or Ecology gage, and ranges that failed to load."""
+    result = load_station(station_id, start_str, end_str)
+    return (None if result.data.empty else result.data), result.failed_ranges
 
-    Order of preference (reliability-first for SPI/dashboard):
-      1. Open-Meteo Historical (no key, gridded, strong modern coverage)
-      2. Meteostat multi-station fallback (skips dead nearest stations)
-      3. Daymet (needs NASA Earthdata; optional)
 
-    Set HYDRO_PREFER_DAYMET=1 to try Daymet earlier when credentials exist.
+def warn_about_missing_ranges(
+    site_id: str, param_cd: str, start_str: str, end_str: str, key: str = ""
+) -> bool:
+    """Tell the user when part of a discharge record failed to download.
+
+    ``key`` separates warnings when one page can load the same record twice.
     """
-    import os
+    if is_ecology(site_id):
+        agency, (_, failed) = "Ecology", fetch_station(site_id, start_str, end_str)
+    else:
+        agency, (_, failed) = "USGS", fetch_discharge_result(site_id, param_cd, start_str, end_str)
+    if not failed:
+        return False
+    ranges = ", ".join(f"{start} to {end}" for start, end in failed)
+    st.warning(
+        f"{agency} did not return part of the record for {site_id}: {ranges}. "
+        "Results below leave out those dates."
+        + (f" If this keeps happening, set a free USGS key as {KEY_VARIABLE} (see the README)."
+           if agency == "USGS" else "")
+    )
+    if st.button("Try again", key=f"btn_retry_{key}_{site_id}_{start_str}_{end_str}"):
+        st.cache_data.clear()
+        st.rerun()
+    return True
 
-    start_dt = datetime.strptime(start_str, "%Y-%m-%d")
-    end_dt = datetime.strptime(end_str, "%Y-%m-%d")
 
-    prefer_daymet = os.environ.get("HYDRO_PREFER_DAYMET", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_recent_readings(site_id: str, start_str: str, end_str: str) -> pd.DataFrame:
+    """Latest 15-minute discharge readings, refreshed every 15 minutes."""
+    return fetch_instantaneous_values(
+        site_id, param_cd=DEFAULT_PARAM_DISCHARGE,
+        start_date=start_str, end_date=end_str, aggregate_to_daily=False,
     )
 
-    def _try_open_meteo():
-        try:
-            om = fetch_open_meteo_climate(lat, lon, start_str, end_str)
-            normalized = normalize_climate_columns(om)
-            if normalized is None or normalized.empty:
-                return None
-            # Drop unused columns if only precip/temp requested
-            cols = []
-            if include_temp and "Temp_C" in normalized.columns:
-                cols.append("Temp_C")
-            if include_precip and "Precip_mm" in normalized.columns:
-                cols.append("Precip_mm")
-            if not cols:
-                return None
-            data = normalized[cols]
-            return {
-                "data": data,
-                "source": "Open-Meteo",
-                "message": (
-                    "Loaded gridded Open-Meteo historical climate at the gage location "
-                    "(no station gap / no API key)."
-                ),
-                "station_name": "Open-Meteo grid",
-                "station_distance_km": 0.0,
-            }
-        except Exception as e:
-            logger.info(f"Open-Meteo unavailable for {site_id or (lat, lon)}: {e}")
-            return None
 
-    def _try_daymet():
-        if not site_id:
-            return None
-        variables = []
-        if include_precip:
-            variables.append("prcp")
-        if include_temp:
-            variables.extend(["tmin", "tmax"])
-        try:
-            from hydrology.data.hyriver import get_daymet_climate
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_climate(station_id: str, lat: float, lon: float, start_str: str, end_str: str):
+    """
+    Basin climate for a gage as (daily frame or None, note for the reader).
 
-            daymet = get_daymet_climate(
-                site_id, start_str, end_str, variables=variables or None
-            )
-            normalized = normalize_climate_columns(daymet)
-            if normalized is not None and not normalized.empty:
-                return {
-                    "data": normalized,
-                    "source": "Daymet",
-                    "message": "Loaded gridded Daymet climate data for the selected gage.",
-                }
-        except Exception as e:
-            logger.info(f"Daymet climate unavailable for {site_id}: {e}")
-        return None
-
-    def _try_meteostat():
-        station_climate = normalize_climate_columns(
-            fetch_climate_data(
-                lat,
-                lon,
-                pd.Timestamp(start_dt),
-                pd.Timestamp(end_dt),
-                include_temp=include_temp,
-                include_precip=include_precip,
-            )
-        )
-        if station_climate is not None and not station_climate.empty:
-            station = None
-            try:
-                station = fetch_nearest_station_info(lat, lon, prefer_recent=True)
-            except Exception:
-                pass
-            dist = None
-            name = None
-            if station:
-                dist = station.get("distance_km")
-                name = station.get("name")
-            msg = "Loaded climate data from a Meteostat station with period coverage."
-            if name and dist is not None:
-                msg = (
-                    f"Loaded Meteostat station “{name}” "
-                    f"({float(dist):.1f} km from the gage)."
-                )
-            elif name:
-                msg = f"Loaded Meteostat station “{name}”."
-            return {
-                "data": station_climate,
-                "source": "Meteostat",
-                "message": msg,
-                "station_name": name,
-                "station_distance_km": dist,
-            }
-        return None
-
-    if prefer_daymet:
-        daymet_result = _try_daymet()
-        if daymet_result:
-            return daymet_result
-
-    # Primary: Open-Meteo (fixes sites where nearest Meteostat station is historical-only)
-    om = _try_open_meteo()
-    if om:
-        return om
-
-    meteo = _try_meteostat()
-    if meteo:
-        return meteo
-
-    daymet_result = _try_daymet()
-    if daymet_result:
-        return daymet_result
-
-    return {
-        "data": None,
-        "source": "Unavailable",
-        "message": (
-            "Could not load climate data from Open-Meteo, Meteostat, or Daymet "
-            "for this site and date range."
-        ),
-    }
+    The note says what area the climate stands for, or why there is none.
+    """
+    try:
+        result = load_climate(station_id, lat, lon, start_str, end_str)
+        note = climate_area(station_id, lat, lon).describe()
+    except Exception as e:
+        logger.warning(f"Climate unavailable for {station_id}: {e}")
+        return None, f"Climate could not be loaded: {e}"
+    if result.data.empty:
+        reason = "The climate service did not respond." if result.failed_ranges else "PRISM starts in 1981."
+        return None, f"No climate for this period. {reason}"
+    return ensure_utc(result.data), note
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_climate_cached(lat: float, lon: float, start_str: str, end_str: str, site_id: str | None = None):
-    """Fetch normalized climate data - cached."""
-    return fetch_climate_cached_result(lat, lon, start_str, end_str, site_id)["data"]
+def load_peaks(site_id: str):
+    """Annual peak flows of a gage, with the USGS codes where there are any."""
+    return load_annual_peaks(site_id)
 
 
-def normalize_climate_columns(df: pd.DataFrame | None) -> pd.DataFrame | None:
-    """Normalize supported climate providers to app column names."""
-    if df is None or df.empty:
-        return df
+def fetch_snow(station_id: str, lat: float, lon: float, start_str: str, end_str: str):
+    """
+    Snow water in the mountains above a gage as (daily series or None, note for the reader).
 
-    climate = df.copy()
-    rename_map = {
-        'precip_mm': 'Precip_mm',
-        'prcp': 'Precip_mm',
-        'tmean_c': 'Temp_C',
-        'tavg': 'Temp_C',
-    }
-    climate = climate.rename(columns={k: v for k, v in rename_map.items() if k in climate.columns})
-
-    if 'Temp_C' not in climate.columns and {'tmin_c', 'tmax_c'}.issubset(climate.columns):
-        climate['Temp_C'] = (climate['tmin_c'] + climate['tmax_c']) / 2
-
-    keep_cols = [col for col in ['Temp_C', 'Precip_mm'] if col in climate.columns]
-    if not keep_cols:
-        return None
-
-    climate = ensure_utc(climate[keep_cols])
-    if 'Precip_mm' in climate.columns:
-        climate['Precip_mm'] = climate['Precip_mm'].fillna(0)
-    if 'Temp_C' in climate.columns:
-        climate['Temp_C'] = climate['Temp_C'].ffill().bfill()
-    return climate
+    The note is empty where there are no snow stations, because most lowland rivers have none.
+    """
+    try:
+        stations = stations_for_gage(station_id, lat, lon)
+        if stations.empty:
+            return None, ""
+        result = load_snow(station_id, lat, lon, start_str, end_str)
+    except Exception as e:
+        logger.warning(f"Snow unavailable for {station_id}: {e}")
+        return None, "Mountain snow could not be loaded."
+    if result.data.empty:
+        return None, "The snow service did not respond." if result.failed_ranges else ""
+    return result.data[SNOW_WATER], describe_stations(stations)
 
 
 # =============================================================================
 # UI COMPONENTS
 # =============================================================================
 
-FIPS_TO_STATE = {
-    '16': 'Idaho', '30': 'Montana', '32': 'Nevada',
-    '41': 'Oregon', '53': 'Washington', '56': 'Wyoming',
-}
-
-
-def get_site_options(inventory_df):
-    """Build site selection options list from inventory."""
-    return [f"{row['site_id']} - {str(row.get('description', ''))[:40]}"
-            for _, row in inventory_df.iterrows()]
-
-
-def _filter_inventory(inventory_df, search_text="", state_filter="All States"):
-    """Filter inventory by search text and state."""
-    filtered = inventory_df.copy()
-
-    if state_filter != "All States":
-        state_cd = next((k for k, v in FIPS_TO_STATE.items() if v == state_filter), None)
-        if state_cd:
-            filtered = filtered[filtered['state_cd'].astype(str) == state_cd]
-
-    if search_text:
-        search = search_text.lower()
-        mask = (
-            filtered['site_id'].astype(str).str.contains(search, na=False) |
-            filtered['description'].astype(str).str.lower().str.contains(search, na=False)
-        )
-        filtered = filtered[mask]
-
-    return filtered
-
-
-def site_picker(inventory_df, key="site", label="Select Site",
-                location="sidebar", multi=False, max_selections=None,
-                show_search=True):
+def gage_picker(label="Gage", key=GAGE_KEY, usgs_only=False) -> str:
     """
-    Site picker with search filter and state grouping.
-    Returns selected site_id string (or list for multi).
+    One searchable list of gages. Type a river name or number to find one.
+
+    With the default key the choice is shared by every page.
     """
-    container = st.sidebar if location == "sidebar" else st
-
-    # Search and filter controls
-    if show_search:
-        col_search, col_state = container.columns([2, 1])
-        with col_search:
-            search = st.text_input(
-                "Search sites", placeholder="River name or site ID...",
-                key=f"{key}_search", label_visibility="collapsed",
-            )
-        with col_state:
-            states = ["All States"] + sorted(FIPS_TO_STATE.values())
-            state_filter = st.selectbox(
-                "State", states, key=f"{key}_state", label_visibility="collapsed",
-            )
-    else:
-        search = ""
-        state_filter = "All States"
-
-    filtered = _filter_inventory(inventory_df, search, state_filter)
-
-    if filtered.empty:
-        container.warning("No sites match your search")
-        return [] if multi else None
-
-    site_options = [f"{row['site_id']} - {str(row.get('description', ''))[:60]}"
-                    for _, row in filtered.iterrows()]
-
-    if show_search and (search or state_filter != "All States"):
-        container.caption(f"{len(site_options)} sites found")
-
-    if multi:
-        kwargs = {"max_selections": max_selections} if max_selections else {}
-        selected = container.multiselect(label, site_options, key=f"{key}_multi", **kwargs)
-        return [extract_site_id(s) for s in selected]
-    else:
-        # Determine default index: query params > global state > preferred site > 0
-        default_index = 0
-        last_used_key = f"{key}_last_site"
-        preferred_site = "12422500"  # Spokane River at Spokane, WA
-
-        # On fresh page load, clear stale widget key so global state wins
-        page_init_key = f"{key}_page_initialized"
-        widget_key = f"{key}_select"
-        if page_init_key not in st.session_state:
-            st.session_state[page_init_key] = True
-            if widget_key in st.session_state:
-                del st.session_state[widget_key]
-
-        query_site = st.query_params.get("site")
-        global_site = st.session_state.get("global_last_site")
-        target_site = query_site or global_site or st.session_state.get(last_used_key) or preferred_site
-
-        if target_site:
-            for i, opt in enumerate(site_options):
-                if opt.startswith(str(target_site)):
-                    default_index = i
-                    break
-
-        selected = container.selectbox(label, site_options, index=default_index,
-                                       key=f"{key}_select")
-        site_id = extract_site_id(selected)
-
-        # Persist selection to session_state, global state, and query params
-        if site_id:
-            st.session_state[last_used_key] = site_id
-            st.session_state["global_last_site"] = site_id
-            st.query_params["site"] = site_id
-
-        return site_id
+    gages = get_gages()
+    if usgs_only:
+        gages = gages[gages["agency"] == "USGS"]
+    names = {gage["site_id"]: gage_label(gage) for gage in gages.to_dict("records")}
+    options = sorted(names, key=names.get)
+    if usgs_only and st.session_state.get(GAGE_KEY, DEFAULT_GAGE) not in options:
+        key = "site_usgs"  # leave the shared Ecology gage alone
+    if key == GAGE_KEY:
+        st.session_state[key] = current_gage(options)
+    elif st.session_state.get(key) not in options:
+        st.session_state[key] = current_gage(options) if GAGE_KEY in st.session_state else DEFAULT_GAGE
+    site_id = st.selectbox(label, options, format_func=names.get, key=key,
+                           help="Type a river name or gage number. USGS and Washington Ecology gages.")
+    if key == GAGE_KEY:
+        st.query_params["site"] = site_id
+    return site_id
 
 
-def sidebar_site_picker(inventory_df, key="site", label="Select Site", multi=False, max_selections=None):
-    """Legacy wrapper - use site_picker() for new code."""
-    return site_picker(inventory_df, key=key, label=label,
-                       location="sidebar", multi=multi,
-                       max_selections=max_selections, show_search=False)
-
-
-def sidebar_date_range(key_prefix="global", default_start=None, default_end=None):
-    """
-    Render date range picker in sidebar with year sliders.
-    Returns (start_date, end_date) tuple.
-    """
-    if default_start is None:
-        default_start = date(2015, 1, 1)
-    if default_end is None:
-        default_end = date.today()
-
-    min_year = 1900
-    current_year = date.today().year
-    today = date.today()
-
-    start_year_key = f"{key_prefix}_start_year"
-    end_year_key = f"{key_prefix}_end_year"
-
-    if start_year_key not in st.session_state:
-        st.session_state[start_year_key] = default_start.year
-    if end_year_key not in st.session_state:
-        st.session_state[end_year_key] = default_end.year
-
-    st.sidebar.subheader("Date Range")
-
-    start_year = st.sidebar.slider(
-        "Start Year",
-        min_value=min_year,
-        max_value=current_year,
-        value=st.session_state[start_year_key],
-        key=f"{key_prefix}_start_slider"
-    )
-
-    end_year = st.sidebar.slider(
-        "End Year",
-        min_value=min_year,
-        max_value=current_year,
-        value=st.session_state[end_year_key],
-        key=f"{key_prefix}_end_slider"
-    )
-
-    st.session_state[start_year_key] = start_year
-    st.session_state[end_year_key] = end_year
-
-    start = date(start_year, 1, 1)
-    end = min(date(end_year, 12, 31), today)
-
-    if start > end:
-        start, end = end, start
-
-    days_diff = (end - start).days
-    st.sidebar.caption(f"{start} to {end} ({days_diff:,} days)")
-
-    return start, end
-
-
-def display_site_info(site_info: dict, show_check_button: bool = True):
-    """Display site information and data availability in sidebar."""
-    site_id = site_info.get('site_id', 'Unknown')
-    lat = site_info.get('latitude')
-    lon = site_info.get('longitude')
-    desc = site_info.get('description', site_id)
-    drain_area = site_info.get('drain_area_sq_mi')
-
-    st.sidebar.markdown(f"**{desc}**")
-    if lat and lon:
-        st.sidebar.text(f"Lat: {float(lat):.4f}, Lon: {float(lon):.4f}")
-    if drain_area:
-        st.sidebar.text(f"Drainage Area: {drain_area} sq mi")
-
-    st.sidebar.markdown("---")
-    st.sidebar.subheader("Data Availability")
-
-    confirmed_key = f"confirmed_coverage_{site_id}"
-    confirmed_coverage = st.session_state.get(confirmed_key)
-
-    availability_text = []
-
-    # Discharge
-    if confirmed_coverage and confirmed_coverage.get('discharge'):
-        dc = confirmed_coverage['discharge']
-        windows_str = format_availability_windows(dc.get('windows', []))
-        coverage_pct = dc.get('coverage_pct', 0)
-        if coverage_pct < 90:
-            availability_text.append(f"⚠️ **Discharge** ({windows_str}) - {coverage_pct:.0f}% coverage")
-        else:
-            availability_text.append(f"✅ **Discharge** ({windows_str})")
-    else:
-        discharge_windows = find_availability_windows(site_id, DEFAULT_PARAM_DISCHARGE)
-        if discharge_windows:
-            windows_str = format_availability_windows(discharge_windows)
-            availability_text.append(f"✅ **Discharge** ({windows_str})")
-        else:
-            availability_text.append("❌ **Discharge** (not available)")
-
-    # Gage Height
-    if confirmed_coverage and confirmed_coverage.get('stage'):
-        sc = confirmed_coverage['stage']
-        windows_str = format_availability_windows(sc.get('windows', []))
-        coverage_pct = sc.get('coverage_pct', 0)
-        if coverage_pct < 90:
-            availability_text.append(f"⚠️ **Gage Height** ({windows_str}) - {coverage_pct:.0f}% coverage")
-        else:
-            availability_text.append(f"✅ **Gage Height** ({windows_str})")
-    elif confirmed_coverage:
-        availability_text.append("❌ **Gage Height** (not in data)")
-    else:
-        stage_dv_windows = find_availability_windows(site_id, DEFAULT_PARAM_STAGE)
-        if stage_dv_windows:
-            windows_str = format_availability_windows(stage_dv_windows)
-            availability_text.append(f"✅ **Gage Height** ({windows_str})")
-        else:
-            stage_iv_windows = find_availability_windows(site_id, DEFAULT_PARAM_STAGE, check_iv=True)
-            if stage_iv_windows:
-                windows_str = format_availability_windows(stage_iv_windows)
-                availability_text.append(f"✅ **Gage Height** IV ({windows_str})")
-            else:
-                availability_text.append("❌ **Gage Height** (not available)")
-
-    # Climate
-    if lat and lon:
-        station = get_weather_station_info(float(lat), float(lon))
-        if station:
-            dist = station.get('distance_km')
-            name = station.get('name', 'Unknown')[:25]
-            daily_start = station.get('daily_start')
-            daily_end = station.get('daily_end')
-
-            if daily_start and daily_end:
-                coverage = f"{daily_start[:4]}-{daily_end[:4]}"
-            elif daily_start:
-                coverage = f"{daily_start[:4]}-present"
-            else:
-                coverage = "varies"
-
-            if dist is not None:
-                if dist < 20:
-                    availability_text.append(f"✅ **Climate** ({name})")
-                    availability_text.append(f"   ↳ {dist:.1f} km, {coverage}")
-                elif dist < 50:
-                    availability_text.append(f"⚠️ **Climate** ({name})")
-                    availability_text.append(f"   ↳ {dist:.1f} km, {coverage}")
-                else:
-                    availability_text.append(f"⚠️ **Climate** ({name})")
-                    availability_text.append(f"   ↳ {dist:.0f} km (distant), {coverage}")
-            else:
-                availability_text.append(f"⚠️ **Climate** ({name}, {coverage})")
-        else:
-            availability_text.append("❌ **Climate** (no station found)")
-    else:
-        availability_text.append("❌ **Climate** (no coordinates)")
-
-    for text in availability_text:
-        st.sidebar.markdown(text)
+def gages_picker(label: str, key: str, max_selections: int) -> list:
+    """Pick several gages from the same list, starting with the current one."""
+    names = {gage["site_id"]: gage_label(gage) for gage in get_gages().to_dict("records")}
+    options = sorted(names, key=names.get)
+    if key not in st.session_state:
+        st.session_state[key] = [current_gage(options)]
+    return st.multiselect(label, options, format_func=names.get, key=key, max_selections=max_selections,
+                          placeholder="Type a river name or gage number")
 
 
 # =============================================================================
 # PROCESSING FUNCTIONS
 # =============================================================================
 
-def process_site_data(site_id: str, lat: float, lon: float, start_str: str, end_str: str):
+def process_site_data(
+    site_id: str, lat: float, lon: float, start_str: str, end_str: str, with_climate: bool = False
+):
     """
-    Fetch and process data for a single site.
-    Returns dict with df_q, df_merged, analysis_results.
+    Fetch and process data for a single gage.
+
+    Climate takes several requests, so ask for it only when a figure needs it.
+    Returns None when there is no discharge.
     """
-    df_q = fetch_discharge_data(site_id, DEFAULT_DISCHARGE_CODE, start_str, end_str)
+    df_q, _ = fetch_station(site_id, start_str, end_str)
     if df_q is None or df_q.empty:
         return None
-
-    try:
-        df_stage = fetch_stage_data(site_id, start_str, end_str)
-        if df_stage is not None and not df_stage.empty:
-            df_stage = df_stage.rename(columns={'Stage_ft': 'Gage_Height_ft'})
-            df_q = df_q.join(df_stage[['Gage_Height_ft']], how='left')
-    except Exception as e:
-        logger.info(f"Stage data not available for {site_id}: {e}")
-
-    df_climate = fetch_climate_cached(lat, lon, start_str, end_str, site_id)
-
-    df_merged = None
-    analysis_results = None
-
-    if df_q is not None and not df_q.empty and df_climate is not None and not df_climate.empty:
-        df_q = ensure_utc(df_q)
-        df_climate = ensure_utc(df_climate)
-
-        df_merged = pd.merge(df_q, df_climate, left_index=True, right_index=True, how='inner')
-
-        if df_merged.empty:
-            logger.warning(f"Merge produced empty result. df_q: {len(df_q)} rows, df_climate: {len(df_climate)} rows")
-            df_merged = None
-        else:
-            analysis_results = analyze_correlation(df_merged)
-
-    discharge_coverage = analyze_data_coverage(df_q, start_str, end_str) if df_q is not None else None
-
-    stage_coverage = None
-    if df_q is not None and 'Gage_Height_ft' in df_q.columns:
-        stage_df = df_q[['Gage_Height_ft']].dropna()
-        stage_coverage = analyze_data_coverage(stage_df, start_str, end_str)
-
-    return {
+    df_q = ensure_utc(df_q)
+    stage = df_q[[columns.STAGE]].dropna() if columns.STAGE in df_q else None
+    data = {
         'df_q': df_q,
-        'df_merged': df_merged,
-        'analysis_results': analysis_results,
-        'discharge_count': len(df_q) if df_q is not None else 0,
-        'climate_count': len(df_climate) if df_climate is not None else 0,
-        'merged_count': len(df_merged) if df_merged is not None else 0,
-        'discharge_coverage': discharge_coverage,
-        'stage_coverage': stage_coverage
+        'df_merged': None,
+        'analysis_results': None,
+        'climate_note': None,
+        'discharge_count': len(df_q),
+        'merged_count': 0,
+        'discharge_coverage': analyze_data_coverage(df_q, start_str, end_str),
+        'stage_coverage': analyze_data_coverage(stage, start_str, end_str) if stage is not None else None,
+    }
+    return add_climate(data, site_id, lat, lon, start_str, end_str) if with_climate else data
+
+
+def add_climate(data: dict, site_id: str, lat: float, lon: float, start_str: str, end_str: str) -> dict:
+    """Return the gage data with basin climate merged in, where available."""
+    climate, note = fetch_climate(site_id, lat, lon, start_str, end_str)
+    merged = merge_discharge_climate(data['df_q'], climate)
+    if merged.empty:
+        return {**data, 'climate_note': note}
+    return {
+        **data,
+        'df_merged': merged,
+        'analysis_results': analyze_correlation(merged),
+        'climate_note': note,
+        'merged_count': len(merged),
     }
 
 
-def create_comparison_figure(plot_name, data_list, titles, nrows, ncols, dpi=150):
+def plots_need_climate(plot_keys) -> bool:
+    """Whether any of these plots uses temperature or precipitation."""
+    return any(
+        PLOTS[key].category == 'climate' or {'df_merged', 'df_climate'} & set(PLOTS[key].requires)
+        for key in plot_keys if key in PLOTS
+    )
+
+
+# Figures whose axes are quantities, not dates, so equal axes make them comparable
+SAME_AXES = {"flow_duration", "monthly_boxplot", "hexbin_temp", "seasonal_scatter", "lagged_precip", "lag_correlation"}
+
+
+def create_comparison_figure(plot_name, data_list, titles, nrows, ncols, dpi=150, same_axes=False):
     """
     Create a comparison figure with multiple subplots.
+
+    With ``same_axes`` the panels share their limits where the figure allows it.
     """
     fig, axes = plt.subplots(nrows, ncols, figsize=(6*ncols, 5*nrows), dpi=dpi, squeeze=False)
 
@@ -937,16 +432,23 @@ def create_comparison_figure(plot_name, data_list, titles, nrows, ncols, dpi=150
             ax.text(0.5, 0.5, "No Data", ha='center', va='center', transform=ax.transAxes)
             ax.set_title(title, fontsize=10)
 
+    if same_axes and plot_name in SAME_AXES:
+        drawn = [axes[i // ncols, i % ncols] for i, data in enumerate(data_list) if data is not None]
+        if drawn:
+            for get, set_ in (("get_xlim", "set_xlim"), ("get_ylim", "set_ylim")):
+                low, high = zip(*(getattr(ax, get)() for ax in drawn))
+                for ax in drawn:
+                    getattr(ax, set_)(min(low), max(high))
+
     total_plots = len(data_list)
     for idx in range(total_plots, nrows * ncols):
         row = idx // ncols
         col = idx % ncols
         axes[row, col].set_visible(False)
 
-    fig.suptitle(f"Comparison: {plot_name}", fontsize=12, fontweight='bold')
+    fig.suptitle(PLOTS[plot_name].name if plot_name in PLOTS else plot_name, fontsize=12, fontweight='bold')
     fig.tight_layout()
-    from hydrology.visualization.composer import style_matplotlib_dark
-    return style_matplotlib_dark(fig)
+    return fig
 
 
 def render_data_download(df: pd.DataFrame, filename_prefix: str = "discharge"):
@@ -959,126 +461,42 @@ def render_data_download(df: pd.DataFrame, filename_prefix: str = "discharge"):
         data=csv_data,
         file_name=f"{filename_prefix}_data.csv",
         mime="text/csv",
+        key=f"btn_csv_{filename_prefix}",
     )
 
 
-def render_export_buttons(fig, filename_base: str, dpi: int):
-    """Render export buttons for a figure."""
-    st.subheader("Export")
-    col1, col2 = st.columns(2)
-
-    buf_png = io.BytesIO()
-    fig.savefig(buf_png, format='png', dpi=dpi, bbox_inches='tight', facecolor='white')
-    buf_png.seek(0)
-    col1.download_button("PNG (light)", buf_png, f"{filename_base}.png", "image/png")
-
-    buf_pdf = io.BytesIO()
-    fig.savefig(buf_pdf, format='pdf', dpi=dpi, bbox_inches='tight', facecolor='white')
-    buf_pdf.seek(0)
-    col2.download_button("PDF (light)", buf_pdf, f"{filename_base}.pdf", "application/pdf")
+def show_chart(fig, key: str, **config) -> None:
+    """A Plotly chart in the reader's colors."""
+    st.plotly_chart(palette.themed(fig), width="stretch", key=key, theme=None,
+                    config={"displaylogo": False, "modeBarButtonsToRemove": ["select2d", "lasso2d"], **config})
 
 
-# Legacy compatibility - date_range_selector in main area (used by some modes)
-def date_range_selector(key_prefix="", default_start=None, default_end=None):
+def figure_files(fig) -> dict:
     """
-    Date range selector with year sliders and manual date inputs (main area version).
-    Returns (start_date, end_date) tuple.
+    A finished figure as files: 'png' and 'pdf' on white, 'screen' for this app.
+
+    The white copies are saved before the dark colors go on, so their text stays
+    dark.
     """
-    if default_start is None:
-        default_start = date(2015, 1, 1)
-    if default_end is None:
-        default_end = date.today()
+    from hydrology.visualization.composer import style_matplotlib_dark
 
-    min_year = 1900
-    current_year = date.today().year
+    def save(kind, **options):
+        buffer = io.BytesIO()
+        fig.savefig(buffer, format=kind, bbox_inches="tight", facecolor=fig.get_facecolor(), **options)
+        return buffer.getvalue()
 
-    start_year_key = f"{key_prefix}_start_year"
-    end_year_key = f"{key_prefix}_end_year"
-
-    if start_year_key not in st.session_state:
-        st.session_state[start_year_key] = default_start.year
-    if end_year_key not in st.session_state:
-        st.session_state[end_year_key] = default_end.year
-
-    start_key = f"{key_prefix}_start"
-    end_key = f"{key_prefix}_end"
-    today = date.today()
-
-    col1, col2 = st.columns(2)
-    with col1:
-        start_year = st.slider(
-            "Start Year",
-            min_value=min_year,
-            max_value=current_year,
-            value=st.session_state[start_year_key],
-            key=f"{key_prefix}_start_slider"
-        )
-        if st.session_state[start_year_key] != start_year:
-            st.session_state[start_year_key] = start_year
-            st.session_state[start_key] = date(start_year, 1, 1)
-        start = date(start_year, 1, 1)
-
-    with col2:
-        end_year = st.slider(
-            "End Year",
-            min_value=min_year,
-            max_value=current_year,
-            value=st.session_state[end_year_key],
-            key=f"{key_prefix}_end_slider"
-        )
-        if st.session_state[end_year_key] != end_year:
-            st.session_state[end_year_key] = end_year
-            st.session_state[end_key] = min(date(end_year, 12, 31), today)
-        end = min(date(end_year, 12, 31), today)
-
-    if start_key in st.session_state and st.session_state[start_key] > today:
-        st.session_state[start_key] = today
-    if end_key in st.session_state and st.session_state[end_key] > today:
-        st.session_state[end_key] = today
-
-    with st.expander("Fine-tune dates"):
-        col3, col4 = st.columns(2)
-        with col3:
-            start_kwargs = dict(
-                min_value=date(1900, 1, 1),
-                max_value=today,
-                key=start_key,
-            )
-            if start_key not in st.session_state:
-                start_kwargs["value"] = start
-            start = st.date_input("Start Date", **start_kwargs)
-        with col4:
-            end_kwargs = dict(
-                min_value=date(1900, 1, 1),
-                max_value=today,
-                key=end_key,
-            )
-            if end_key not in st.session_state:
-                end_kwargs["value"] = end
-            end = st.date_input("End Date", **end_kwargs)
-
-    if start > end:
-        st.warning("⚠️ Start date was after end date - dates have been swapped.")
-        start, end = end, start
-        st.session_state[start_key] = start
-        st.session_state[end_key] = end
-
-    days_diff = (end - start).days
-    if days_diff < 30:
-        st.caption(f"Range: {start} → {end} ({days_diff} days) ⚠️ Short range")
-    else:
-        st.caption(f"Range: {start} → {end} ({days_diff:,} days)")
-
-    return start, end
+    files = {"png": save("png"), "pdf": save("pdf")}
+    style_matplotlib_dark(fig)
+    files["screen"] = save("png")
+    plt.close(fig)
+    return files
 
 
-def plot_selector(available_plots=None):
-    """Plot type selector. Returns list of selected plot names."""
-    if available_plots is None:
-        available_plots = AVAILABLE_PLOTS
-    return multi_plot_selector(available_plots, key_prefix="")
-
-
-def single_plot_selector_widget(key_suffix=""):
-    """Select a single plot type for comparison mode."""
-    return single_plot_selector(AVAILABLE_PLOTS, key_suffix=key_suffix)
+def show_figure(files: dict, filename: str) -> None:
+    """Show a saved figure with its downloads."""
+    st.image(files["png"] if palette.current().name == "light" else files["screen"], width="stretch")
+    png, pdf = st.columns(2)
+    png.download_button("Download PNG", files["png"], f"{filename}.png", "image/png",
+                        width="stretch", key=f"btn_png_{filename}")
+    pdf.download_button("Download PDF", files["pdf"], f"{filename}.pdf", "application/pdf",
+                        width="stretch", key=f"btn_pdf_{filename}")
