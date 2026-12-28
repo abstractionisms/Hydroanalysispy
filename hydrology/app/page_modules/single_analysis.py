@@ -16,7 +16,7 @@ import pandas as pd
 from hydrology.app.shared import (
     add_climate, get_cached_site_info, load_peaks, plots_need_climate, process_site_data,
     fetch_climate, fetch_snow, figure_files, gage_picker,
-    render_data_download, show_chart, show_figure, warn_about_missing_ranges)
+    render_data_download, show_chart, show_figure, warn_about_missing_ranges, warn_no_flow)
 from hydrology.app.state import remember
 from hydrology.app.water_years import full_record, period_picker, yearly_summary
 from hydrology.app.styles import (
@@ -620,7 +620,7 @@ def _render_frequency_view(site_id: str, desc: str) -> None:
         peaks_df = load_peaks(site_id)
 
     if peaks_df is None or peaks_df.empty:
-        st.warning("No peak streamflow data available for this site")
+        warn_no_flow(site_id, "No peak streamflow data available for this site")
         return
 
     split = split_peaks(peaks_df)

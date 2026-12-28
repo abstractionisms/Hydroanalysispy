@@ -11,13 +11,14 @@ from hydrology.analysis.seasonal_context import by_water_year, compare_year, day
 from hydrology.app.maps import gage_map
 from hydrology.app.shared import (
     fetch_climate, fetch_recent_readings, fetch_snow, gage_picker, get_basin_shapes, get_cached_site_info, get_gages,
-    seasonal_thresholds)
+    logger, seasonal_thresholds, warn_no_flow)
 from hydrology.app.styles import hero_html, share_html
 from hydrology.app.water_years import best_period, full_record, yearly_summary
 from hydrology.core import columns
 from hydrology.data.gages import record_label
 from hydrology.data.records import is_ecology
 from hydrology.data.usgs import classify_condition
+from hydrology.data.usgs_api import UsgsRequestError
 from hydrology.visualization.map_utils import get_condition_label
 from hydrology.visualization.year_wheel import basin_svg, year_wheel_svg
 
@@ -31,9 +32,12 @@ def show():
         readings = None
         if not is_ecology(site_id):
             today = date.today()
-            readings = fetch_recent_readings(site_id, (today - timedelta(days=7)).isoformat(), today.isoformat())
+            try:
+                readings = fetch_recent_readings(site_id, (today - timedelta(days=7)).isoformat(), today.isoformat())
+            except UsgsRequestError as error:  # the daily record can still be shown
+                logger.warning(f"No recent readings for {site_id}: {error}")
     if record.empty:
-        st.warning("No daily discharge could be loaded for this gage.")
+        warn_no_flow(site_id)
     else:
         rain = _render_gage(gage, record, readings)
 

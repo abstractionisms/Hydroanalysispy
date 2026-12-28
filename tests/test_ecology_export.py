@@ -52,6 +52,16 @@ def test_full_days_are_averaged(step, readings):
     assert days["status"].tolist() == ["Estimated"]
 
 
+@pytest.mark.parametrize("few, expected", [("Good quality provisional data", "Provisional"),
+                                           ("Estimated data", "Estimated")])
+def test_a_day_is_only_as_certain_as_its_least_certain_reading(few, expected):
+    times = pd.date_range("2024-03-10", periods=96, freq="15min")
+    readings = pd.DataFrame({"parameter": "Discharge", "time": times, "value": 5.0,
+                             "qualifier": ["Good quality reviewed data"] * 93 + [few] * 3})
+
+    assert export.daily_means(readings)["status"].tolist() == [expected]
+
+
 def test_days_with_withheld_readings_are_left_out():
     times = pd.date_range("2024-01-01", periods=96, freq="15min")[:80]
 

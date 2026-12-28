@@ -215,7 +215,7 @@ def generate_two_gage_plots(df_upstream, df_downstream, output_dir, df_climate=N
 def main():
     parser = argparse.ArgumentParser(description='Generate Spokane River dry-reach capstone plots')
     parser.add_argument('--output-dir', type=str,
-                        default=r'outputs/focus plots',
+                        default='outputs/focus plots',
                         help='Output directory for plots')
     parser.add_argument('--end', type=str, default='today',
                         help='End date (YYYY-MM-DD or "today")')

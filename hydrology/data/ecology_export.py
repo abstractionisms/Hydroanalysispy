@@ -48,6 +48,8 @@ MIN_DAYS_PER_YEAR = 330
 # so averaging what is left of such a day would understate it.
 FULL_DAY_SHARE = 0.95
 
+_LEAST_CERTAIN_LAST = [columns.APPROVED, columns.PROVISIONAL, columns.ESTIMATED]
+
 _SERIES_LABEL = re.compile(
     r'<label for="chkParam-(?P<id>[0-9a-f-]{36})"[^>]*>\s*(?P<name>[^<]+?)\s*</label>'
 )
@@ -111,6 +113,11 @@ def _status(qualifier: str) -> str:
     return columns.APPROVED if "reviewed" in note else columns.PROVISIONAL
 
 
+def _worst_status(qualifiers: pd.Series) -> str:
+    """The least certain status among a day's readings, since the mean uses them all."""
+    return max({_status(note) for note in qualifiers.unique()}, key=_LEAST_CERTAIN_LAST.index)
+
+
 def daily_means(readings: pd.DataFrame) -> pd.DataFrame:
     """Daily mean discharge and stage from full days of readings."""
     result = {}
@@ -126,8 +133,7 @@ def daily_means(readings: pd.DataFrame) -> pd.DataFrame:
         result[column] = by_day["value"].mean()[full]
         if column == columns.DISCHARGE:
             result[DAILY_MAXIMUM] = by_day["value"].max()[full]
-            result[columns.STATUS] = by_day["qualifier"].agg(
-                lambda notes: _status(notes.mode().iloc[0]))[full]
+            result[columns.STATUS] = by_day["qualifier"].agg(_worst_status)[full]
     if not result:
         return pd.DataFrame(columns=DAILY_COLUMNS)
     frame = pd.DataFrame(result)

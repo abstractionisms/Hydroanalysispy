@@ -11,7 +11,7 @@ from hydrology.app.page_modules.relationships import render_relationships
 from hydrology.app.plot_config import compare_plot_picker
 from hydrology.app.shared import (
     create_comparison_figure, figure_files, gage_picker, gages_picker, get_cached_site_info, load_peaks,
-    plots_need_climate, process_site_data, show_chart, show_figure, warn_about_missing_ranges)
+    plots_need_climate, process_site_data, show_chart, show_figure, warn_about_missing_ranges, warn_no_flow)
 from hydrology.app.state import remember
 from hydrology.app.water_years import (
     Period, best_period, full_record, limits, period_picker, summaries_of)
@@ -97,7 +97,7 @@ def _compare_periods():
     site = gage_picker("Gage")
     summary = summaries_of([site])
     if not summary:
-        st.warning("No daily discharge could be loaded for this gage.")
+        warn_no_flow(site)
         return
     first, last = limits(list(summary.values()))
     if last - first < 3:

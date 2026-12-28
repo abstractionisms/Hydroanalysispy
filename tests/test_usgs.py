@@ -56,6 +56,16 @@ class TestClient:
             usgs_api.get_json("http://test")
         assert get.call_count == 2
 
+    def test_rate_limit_is_remembered_until_a_request_works(self, get, sleep):
+        get.return_value = _reply(429)
+        with pytest.raises(usgs_api.UsgsRateLimitError):
+            usgs_api.get_json("http://test")
+        assert usgs_api.rate_limited()
+
+        get.return_value = _reply(200, {"ok": 1})
+        usgs_api.get_json("http://test")
+        assert not usgs_api.rate_limited()
+
     def test_key_is_sent_as_a_header_not_in_the_address(self, get, sleep, monkeypatch):
         monkeypatch.setenv(usgs_api.KEY_VARIABLE, "example")
         get.return_value = _reply(200)

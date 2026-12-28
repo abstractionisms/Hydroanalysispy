@@ -25,6 +25,8 @@ KEY_VARIABLE = "API_USGS_PAT"
 PAGE_SIZE = 50_000
 RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 
+_refused = False  # whether the newest answer was "too many requests"
+
 
 class UsgsRequestError(Exception):
     """USGS could not be reached or refused the request."""
@@ -32,6 +34,11 @@ class UsgsRequestError(Exception):
 
 class UsgsRateLimitError(UsgsRequestError):
     """Too many requests this hour."""
+
+
+def rate_limited() -> bool:
+    """Whether USGS is refusing requests until the hour is over."""
+    return _refused
 
 
 def get_json(
@@ -42,6 +49,7 @@ def get_json(
     timeout: int = 90,
 ) -> Dict[str, Any]:
     """GET a JSON document, retrying temporary failures with growing pauses."""
+    global _refused
     key = os.environ.get(KEY_VARIABLE, "").strip()
     headers = {"X-Api-Key": key} if key else {}
     problem = ""
@@ -54,6 +62,7 @@ def get_json(
             problem = str(error)
             logger.warning(f"USGS request failed ({attempt + 1}/{retries}): {error}")
             continue
+        _refused = response.status_code == 429
         if response.status_code == 200:
             return response.json()
         problem = f"HTTP {response.status_code}"

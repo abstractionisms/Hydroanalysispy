@@ -25,7 +25,7 @@ from hydrology.data.usgs import (
     fetch_instantaneous_values, DEFAULT_PARAM_DISCHARGE,
     fetch_current_conditions, fetch_daily_percentiles, classify_condition
 )
-from hydrology.data.usgs_api import KEY_VARIABLE
+from hydrology.data.usgs_api import KEY_VARIABLE, rate_limited
 from hydrology.data.climate import climate_area, load_climate, merge_discharge_climate
 from hydrology.data.snow import SNOW_WATER, describe_stations, load_snow, stations_for_gage
 from hydrology.data.records import is_ecology, load_annual_peaks, load_daily_values, load_station
@@ -201,6 +201,15 @@ def fetch_station(station_id: str, start_str: str, end_str: str):
     """Daily record of a USGS or Ecology gage, and ranges that failed to load."""
     result = load_station(station_id, start_str, end_str)
     return (None if result.data.empty else result.data), result.failed_ranges
+
+
+def warn_no_flow(site_id: str, otherwise: str = "No daily discharge could be loaded for this gage.") -> None:
+    """Say why a gage shows nothing: USGS refusing requests, or no record."""
+    if rate_limited() and not is_ecology(site_id):
+        st.warning("USGS has reached its hourly request limit for this app. Gages opened before still work. "
+                   "Try this one again in about an hour.")
+    else:
+        st.warning(otherwise)
 
 
 def warn_about_missing_ranges(

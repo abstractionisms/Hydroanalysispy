@@ -12,7 +12,7 @@ import pandas as pd
 import streamlit as st
 
 from hydrology.analysis.seasonal_context import water_year
-from hydrology.app.shared import fetch_station, get_cached_site_info, show_chart
+from hydrology.app.shared import fetch_station, get_cached_site_info, show_chart, warn_no_flow
 from hydrology.core import columns
 from hydrology.visualization.interactive import record_strip
 
@@ -111,7 +111,7 @@ def period_picker(site_ids: List[str], label: str = "Water years", key: str = "y
     with st.spinner("Reading the record (longer the first time)..."):
         summaries = summaries_of(site_ids)
     if not summaries:
-        st.warning("No daily discharge could be loaded for this gage.")
+        warn_no_flow(site_ids[0])
         st.stop()
     first, last = limits(list(summaries.values()))
     if first == last:
