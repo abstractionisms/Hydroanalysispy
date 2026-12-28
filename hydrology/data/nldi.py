@@ -16,9 +16,8 @@ Example:
 
 import time
 import random
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Set
 import requests
-import pandas as pd
 
 from ..core.logging_setup import get_logger
 
@@ -181,7 +180,8 @@ def discover_related_sites(
     direction: str = 'both',
     distance_km: float = 100,
     include_tributaries: bool = False,
-    max_sites: int = 10
+    max_sites: int = 10,
+    only_sites: Optional[Set[str]] = None
 ) -> List[Dict[str, Any]]:
     """
     Discover USGS monitoring sites along the same river network.
@@ -192,6 +192,8 @@ def discover_related_sites(
         distance_km: Maximum distance to search (km)
         include_tributaries: If True, include tributary sites
         max_sites: Maximum number of sites to return
+        only_sites: Keep only these ids. The network also lists wells and lake
+            sampling points, which would otherwise use up ``max_sites``.
 
     Returns:
         List of site dictionaries ordered by distance, with fields:
@@ -242,7 +244,8 @@ def discover_related_sites(
     seen = set()
     unique_sites = []
     for site in all_sites:
-        if site['site_id'] not in seen:
+        wanted = only_sites is None or site['site_id'] in only_sites
+        if wanted and site['site_id'] not in seen:
             seen.add(site['site_id'])
             unique_sites.append(site)
 
@@ -285,28 +288,3 @@ def _haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> f
     # Earth radius in km
     r = 6371
     return c * r
-
-
-def order_sites_by_flow(sites: List[Dict], origin_site_id: str) -> List[Dict]:
-    """
-    Order sites from upstream to downstream along the flow path.
-
-    Args:
-        sites: List of site dictionaries (must include 'direction')
-        origin_site_id: The origin site ID for reference
-
-    Returns:
-        Sites ordered from most upstream to most downstream
-    """
-    # Split into upstream and downstream
-    upstream = [s for s in sites if s.get('direction') == 'upstream']
-    downstream = [s for s in sites if s.get('direction') == 'downstream']
-
-    # Sort upstream by distance (furthest first)
-    upstream.sort(key=lambda s: s.get('distance_km', 0), reverse=True)
-
-    # Sort downstream by distance (closest first)
-    downstream.sort(key=lambda s: s.get('distance_km', 0))
-
-    # Combine: upstream (far to near) + downstream (near to far)
-    return upstream + downstream

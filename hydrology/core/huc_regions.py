@@ -192,12 +192,6 @@ def get_region_name(huc2: str) -> str:
     return region['name'] if region else f"Unknown ({huc2})"
 
 
-def get_region_center(huc2: str) -> List[float]:
-    """Get the center coordinates [lat, lon] for a HUC-2 region."""
-    region = HUC2_REGIONS.get(huc2)
-    return region['center'] if region else [39.8, -98.5]  # Default: US center
-
-
 def get_region_zoom(huc2: str) -> int:
     """Get the recommended zoom level for a HUC-2 region."""
     region = HUC2_REGIONS.get(huc2)

@@ -8,7 +8,7 @@ easy to add support for new parameters.
 Reference: https://help.waterdata.usgs.gov/codes-and-parameters/parameters
 """
 
-from typing import Dict, Any
+from typing import Dict
 from dataclasses import dataclass
 
 
