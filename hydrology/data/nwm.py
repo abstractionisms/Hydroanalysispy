@@ -22,7 +22,6 @@ Example:
     >>> comparison = compare_nwm_usgs('12422500', '2024-01-01', '2024-01-07')
 """
 
-import json
 from datetime import datetime, timedelta
 from dataclasses import dataclass
 from pathlib import Path
@@ -621,7 +620,8 @@ def compare_nwm_usgs(
     if use_instantaneous:
         usgs_data = fetch_instantaneous_values(
             site_id, param_cd='00060',
-            start_date=start_date, end_date=end_date
+            start_date=start_date, end_date=end_date,
+            aggregate_to_daily=False, utc=True
         )
     else:
         usgs_data = fetch_daily_values(

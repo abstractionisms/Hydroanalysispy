@@ -2,11 +2,10 @@
 Timezone handling utilities for hydrology package.
 
 Centralizes timezone normalization to ensure consistent datetime handling
-across all data sources (USGS, Meteostat, etc.).
+across all data sources (USGS, PRISM, etc.).
 """
 
 import pandas as pd
-from typing import Union
 
 # Standard timezone for all hydrology data
 DEFAULT_TIMEZONE = 'UTC'

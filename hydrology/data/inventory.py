@@ -15,6 +15,11 @@ logger = get_logger(__name__)
 
 # Default inventory file location
 DEFAULT_INVENTORY = PROJECT_ROOT / "nwis_inventory_filtered_data_only.txt"
+INVENTORY_COLUMNS = [
+    'site_id', 'description', 'latitude', 'longitude', 'coord_accuracy', 'datum', 'state_cd', 'county_cd',
+    'district_cd', 'alt', 'alt_accuracy', 'alt_datum', 'huc_cd', 'basin_cd',
+    'drain_area_sq_mi', 'contrib_drain_area_sq_mi', 'begin_date', 'count_nu',
+]
 
 
 def load_inventory(inventory_path: Optional[Path] = None) -> pd.DataFrame:
@@ -50,13 +55,7 @@ def load_inventory(inventory_path: Optional[Path] = None) -> pd.DataFrame:
             inventory_path,
             sep='\t',
             header=None,
-            names=[
-                'site_id', 'description', 'latitude', 'longitude',
-                'coord_accuracy', 'datum', 'state_cd', 'county_cd',
-                'district_cd', 'alt', 'alt_accuracy', 'alt_datum',
-                'huc_cd', 'basin_cd', 'drain_area_sq_mi', 'contrib_drain_area_sq_mi',
-                'begin_date', 'count_nu'
-            ],
+            names=INVENTORY_COLUMNS,
             dtype={'site_id': str}
         )
 

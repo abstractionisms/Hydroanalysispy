@@ -12,13 +12,14 @@ import json
 import re
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pandas as pd
 import requests
 
+from ..core import columns
 from ..core.logging_setup import get_logger
 from ..core.paths import DATA_DIR
 from .ecology import load_ecology_stations
@@ -34,6 +35,8 @@ FILE_URL = (
 DISCHARGE_SUFFIX = "DSG_DV"
 STAGE_SUFFIX = "STG_DV"
 PROVISIONAL_CODES = {2, 3, 140}
+# Missing (151) and rejected (215) days can carry a placeholder such as 0.00
+UNUSABLE_CODES = {151, 215}
 MAX_BYTES = 2_000_000
 USER_AGENT = "HydroPlot local cache"
 QUEUE_LIMIT = 4
@@ -46,10 +49,20 @@ _DATA_LINE = re.compile(
     r"\s+(\d+)\s*$"
 )
 _FILE_TOKEN = re.compile(r"\b([A-Za-z0-9]+)_(\d{4})_(DSG|STG)_DV\b")
+_PARAMETER_PERIOD = re.compile(
+    r'data-label="Parameter Name">\s*(?P<name>[^<]*?)\s*'
+    r"(?:<span[^>]*>[^<]*</span>\s*)?</td>\s*"  # "No data since ..." on idle stations
+    r'<td data-label="Period of Record">\s*'
+    r"(?P<start>\d{4}-\d{2}-\d{2})\s*-\s*(?P<end>\d{4}-\d{2}-\d{2})"
+)
 
 
 class EcologyDataError(Exception):
     """A DataStream request or a saved table could not be used."""
+
+
+class EcologyFileMissing(EcologyDataError):
+    """DataStream has no daily values for this station, year, and product."""
 
 
 @dataclass(frozen=True)
@@ -58,6 +71,7 @@ class DownloadResult:
 
     saved: list[Path]
     stopped_on: str | None = None
+    skipped: list[tuple[int, str]] = field(default_factory=list)
 
 
 def water_years_overlapping(start: date, end: date) -> list[int]:
@@ -91,8 +105,9 @@ def parse_daily_table(text: str) -> pd.DataFrame:
         match = _DATA_LINE.match(line.strip())
         if not match:
             continue
-        value = float(match.group(2)) if match.group(2) is not None else None
-        rows.append((match.group(1), value, int(match.group(3))))
+        quality = int(match.group(3))
+        usable = match.group(2) is not None and quality not in UNUSABLE_CODES
+        rows.append((match.group(1), float(match.group(2)) if usable else None, quality))
     frame = pd.DataFrame(rows, columns=["date", "value", "quality"])
     if frame.empty:
         return frame
@@ -102,7 +117,12 @@ def parse_daily_table(text: str) -> pd.DataFrame:
 
 
 def parse_published_years(html: str, station_code: str) -> dict[str, list[int]]:
-    """Read DSG_DV and STG_DV water years for one station from its details page."""
+    """Read discharge and stage water years for one station from its details page.
+
+    Pages used to link every daily file. Since December 2026 they only list each
+    parameter's period of record, so the years are the ones that period covers.
+    Some of those may have no daily file; download_queue() drops them when found.
+    """
     code = station_code.upper()
     discharge: set[int] = set()
     stage: set[int] = set()
@@ -114,6 +134,15 @@ def parse_published_years(html: str, station_code: str) -> dict[str, list[int]]:
             discharge.add(year)
         else:
             stage.add(year)
+    if not discharge and not stage:
+        for match in _PARAMETER_PERIOD.finditer(html):
+            years = water_years_overlapping(
+                date.fromisoformat(match["start"]), date.fromisoformat(match["end"])
+            )
+            if match["name"] == "Discharge":
+                discharge.update(years)
+            elif match["name"] in {"Gage Height", "Stage"}:
+                stage.update(years)
     return {
         "discharge_years": sorted(discharge),
         "stage_years": sorted(stage),
@@ -221,6 +250,8 @@ def download_queue(
     """Download files oldest-first on one HTTP session. Stop at the first failure.
 
     ``limit`` caps one click. The pause sits between files, not before the first.
+    Years that turn out to have no daily values are skipped and forgotten, so
+    they cannot block the years after them.
     """
     code = require_catalog_station(station_code)
     index = read_index(code, cache_dir)
@@ -230,15 +261,20 @@ def download_queue(
         fetch = _session_fetch()
 
     saved: list[Path] = []
+    skipped: list[tuple[int, str]] = []
     for position, (year, suffix) in enumerate(list(files)[:limit]):
         if position:
             sleep(pause_seconds)
         try:
             saved.append(_download_one(code, int(year), suffix, fetch, cache_dir, index))
+        except EcologyFileMissing as exc:
+            logger.info("%s", exc)
+            _mark_unavailable(code, int(year), suffix, index, cache_dir)
+            skipped.append((int(year), suffix))
         except EcologyDataError as exc:
             logger.info("DataStream queue stopped for %s after %s file(s): %s", code, len(saved), exc)
-            return DownloadResult(saved, str(exc))
-    return DownloadResult(saved, None)
+            return DownloadResult(saved, str(exc), skipped)
+    return DownloadResult(saved, None, skipped)
 
 
 def load_cached_series(
@@ -259,7 +295,7 @@ def load_cached_series(
         stage_path = cached_table_path(code, year, STAGE_SUFFIX, cache_dir)
         if stage_path.exists():
             stage = _read_saved_table(stage_path)
-            stage = stage.rename(columns={"value": "Gage_Height_ft", "quality": "stage_quality"})
+            stage = stage.rename(columns={"value": columns.STAGE, "quality": "stage_quality"})
             discharge = discharge.merge(stage, on="date", how="left")
         frames.append(discharge)
     if not frames:
@@ -271,21 +307,6 @@ def load_cached_series(
     end_ts = pd.Timestamp(end).tz_localize("America/Los_Angeles") + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
     combined = combined.loc[(combined.index >= start_ts) & (combined.index <= end_ts)]
     return combined
-
-
-def year_record_status(
-    station_code: str,
-    water_year: int,
-    cache_dir: Path | None = None,
-) -> str | None:
-    """Reviewed, provisional, or unchecked for a cached discharge year."""
-    path = cached_table_path(station_code, water_year, DISCHARGE_SUFFIX, cache_dir)
-    if not path.exists():
-        return None
-    table = _read_saved_table(path)
-    if table.empty:
-        return None
-    return record_status(set(table["quality"].dropna().astype(int)))
 
 
 def _station_dir(station_code: str, cache_dir: Path | None) -> Path:
@@ -321,10 +342,25 @@ def _download_one(
     raw = fetch(_file_url(station_code, water_year, suffix))
     table = parse_daily_table(_decode(raw))
     if table.empty:
-        raise EcologyDataError(
-            f"DataStream returned no daily rows for {station_code} {water_year} {suffix}."
+        raise EcologyFileMissing(
+            f"DataStream has no daily values for {station_code} {water_year} {suffix}."
         )
     return _write_table(station_code, water_year, suffix, raw, cache_dir)
+
+
+def _mark_unavailable(
+    station_code: str,
+    water_year: int,
+    suffix: str,
+    index: dict,
+    cache_dir: Path | None,
+) -> None:
+    """Move a year without daily values out of the published list."""
+    kind = "discharge" if suffix == DISCHARGE_SUFFIX else "stage"
+    index[f"{kind}_years"] = [y for y in index[f"{kind}_years"] if y != water_year]
+    missing = set(index.get(f"unavailable_{kind}_years", [])) | {water_year}
+    index[f"unavailable_{kind}_years"] = sorted(missing)
+    index_path(station_code, cache_dir).write_text(json.dumps(index, indent=2), encoding="utf-8")
 
 
 def _session_fetch():
@@ -336,6 +372,8 @@ def _session_fetch():
             response = session.get(url, timeout=30, headers={"User-Agent": USER_AGENT})
         except requests.RequestException as exc:
             raise EcologyDataError("DataStream could not be reached.") from exc
+        if response.status_code == 404:
+            raise EcologyFileMissing(f"DataStream has no file at {url}.")
         if response.status_code >= 400:
             raise EcologyDataError(f"DataStream returned HTTP {response.status_code}.")
         if len(response.content) > MAX_BYTES:
