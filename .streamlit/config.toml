@@ -1,2 +1,26 @@
 [theme]
-# Auto-generated config
+font = "Sora:https://fonts.googleapis.com/css2?family=Sora:wght@400..700&display=swap"
+baseRadius = "0.75rem"
+buttonRadius = "full"
+
+# Same colors as hydrology/visualization/palette.py
+[theme.dark]
+primaryColor = "#5ff0dc"
+backgroundColor = "#0b0a1a"
+secondaryBackgroundColor = "#17153a"
+textColor = "#f3f1ff"
+borderColor = "#37346a"
+linkColor = "#a9d8ff"
+
+[theme.light]
+primaryColor = "#c23a1b"
+backgroundColor = "#f3f7f0"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#14231d"
+borderColor = "#c4d0c5"
+linkColor = "#1766a8"
+
+[global]
+# The app sets every input from memory (hydrology/app/state.py), so an input
+# having both a default and a remembered value is expected.
+disableWidgetStateDuplicationWarning = true

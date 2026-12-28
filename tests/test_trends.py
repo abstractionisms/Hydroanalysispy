@@ -5,10 +5,8 @@ Tests trend analysis functions including annual/monthly aggregation,
 linear regression, and Mann-Kendall trend tests.
 """
 
-import pytest
 import pandas as pd
 import numpy as np
-from datetime import datetime
 
 from hydrology.analysis.trends import (
     calculate_annual_means,

@@ -4,7 +4,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_pandas_dependency_is_pinned_below_v3_for_meteostat():
+def test_pandas_dependency_is_pinned_below_v3():
     requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
 
     assert "pandas>=2.0.0,<3.0.0" in requirements

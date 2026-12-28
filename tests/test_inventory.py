@@ -4,10 +4,7 @@ Unit tests for hydrology.data.inventory module.
 Tests inventory loading, site lookup, and filtering functions.
 """
 
-import pytest
 import pandas as pd
-from pathlib import Path
-from unittest.mock import patch
 
 from hydrology.data.inventory import (
     load_inventory,

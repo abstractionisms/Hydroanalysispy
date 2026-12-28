@@ -20,7 +20,7 @@ TEST_SITE_ID = '12422500'  # Spokane River - good data availability
 
 # ALL 10 available plots
 ALL_PLOTS = [
-    # Climate-dependent (will show N/A if Meteostat unavailable):
+    # Climate-dependent (will show N/A if PRISM unavailable):
     'anomaly',              # 1. Recent vs historical
     'hexbin_temp',          # 2. Q vs Temperature
     'lagged_precip',        # 3. Q vs lagged precip
@@ -114,7 +114,7 @@ if __name__ == '__main__':
             logger.info(f"  outputs/plots/{TEST_SITE_ID}/multi_plot/")
             logger.info("")
             logger.info("✓ Check the PNG file to verify all plots rendered correctly.")
-            logger.info("✓ Climate-dependent plots (1-5) may show 'N/A' if Meteostat unavailable.")
+            logger.info("✓ Climate-dependent plots (1-5) may show 'N/A' if PRISM unavailable.")
             logger.info("✓ Discharge-only plots (6-10) should all render successfully.")
         else:
             logger.warning("✗ TEST FAILED - No results returned")
