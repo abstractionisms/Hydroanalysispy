@@ -28,6 +28,20 @@ from enum import Enum
 from typing import List, Dict, Any, Optional, Tuple
 from pathlib import Path
 import matplotlib.pyplot as plt
+from matplotlib.collections import QuadMesh
+from matplotlib.colors import to_rgb
+
+
+def _readable_on_dark(color):
+    """The same hue, light enough to stand out on the dark panel. Black becomes near white."""
+    red, green, blue = to_rgb(color)
+    light = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    if light >= 0.42:
+        return color
+    if max(red, green, blue) - min(red, green, blue) < 0.08:  # black or gray
+        return "#e7eef7"
+    blend = (0.62 - light) / (1 - light)
+    return tuple(channel + (1 - channel) * blend for channel in (red, green, blue))
 
 
 def style_matplotlib_dark(fig):
@@ -55,14 +69,18 @@ def style_matplotlib_dark(fig):
             frame.set_edgecolor(spine)
             for item in legend.get_texts():
                 item.set_color(text)
+        # Numbers printed on heatmap cells were already matched to the cell color
+        on_cells = any(isinstance(c, QuadMesh) for c in ax.collections)
         for item in ax.texts:
-            color = str(item.get_color()).lower()
-            if color in {"k", "black", "#000", "#000000"}:
-                item.set_color(text)
-        for line in ax.lines:
-            color = str(line.get_color()).lower()
-            if color in {"k", "black", "#000", "#000000"}:
-                line.set_color(text)
+            box = item.get_bbox_patch()
+            if box is not None:
+                box.set(facecolor=paper, edgecolor="none", alpha=0.75)
+            if not on_cells:
+                item.set_color(_readable_on_dark(item.get_color()))
+        for line in [*ax.lines, *(legend.get_lines() if legend is not None else [])]:
+            line.set_color(_readable_on_dark(line.get_color()))
+            if line.get_marker() not in ("None", None, "", " "):
+                line.set_markeredgecolor(_readable_on_dark(line.get_markeredgecolor()))
     if getattr(fig, "_suptitle", None) is not None:
         fig._suptitle.set_color(text)
     return fig
@@ -129,7 +147,8 @@ def create_multi_plot(
     config: Dict[str, Any] = None,
     save_path: Optional[Path] = None,
     dpi: int = 150,
-    figsize: Optional[Tuple[float, float]] = None
+    figsize: Optional[Tuple[float, float]] = None,
+    finish: bool = True,
 ) -> plt.Figure:
     """
     Create a multi-panel plot figure.
@@ -144,6 +163,7 @@ def create_multi_plot(
         save_path: Optional custom save path (auto-generated if None)
         dpi: DPI for saved figure
         figsize: Optional figure size (width, height) in inches
+        finish: Apply the dark colors and save a file. The app does both itself.
 
     Returns:
         Matplotlib figure object
@@ -271,6 +291,9 @@ def create_multi_plot(
     # Hide unused axes
     for i in range(len(plots), len(axes)):
         axes[i].set_visible(False)
+
+    if not finish:
+        return fig
 
     # Save figure if save_path provided or site_id given
     if save_path is None and site_id:

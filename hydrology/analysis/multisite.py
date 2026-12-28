@@ -20,10 +20,9 @@ Example:
 
 import numpy as np
 import pandas as pd
-from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple, Any
-from scipy import stats, signal
+from scipy import stats
 
 from ..core.logging_setup import get_logger
 from ..core.parameters import DEFAULT_DISCHARGE_CODE

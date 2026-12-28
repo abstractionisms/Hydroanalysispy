@@ -7,9 +7,8 @@ using power-law and other rating curve models.
 
 import numpy as np
 import pandas as pd
-from scipy import stats
 from scipy.optimize import curve_fit
-from typing import Tuple, Optional, Dict, Any
+from typing import Tuple, Dict, Any
 
 from ..core.logging_setup import get_logger
 
