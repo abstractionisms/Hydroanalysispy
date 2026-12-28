@@ -8,15 +8,15 @@ from hydrology.data.ecology_datastream import (
     DISCHARGE_SUFFIX,
     STAGE_SUFFIX,
     EcologyDataError,
+    EcologyFileMissing,
     download_queue,
     load_cached_series,
     parse_daily_table,
     parse_published_years,
     pending_downloads,
-    record_status,
+    read_index,
     refresh_published_years,
     water_years_overlapping,
-    year_record_status,
 )
 
 DISCHARGE = """\
@@ -144,20 +144,68 @@ def test_unknown_station_does_not_call_datastream(tmp_path):
         raise AssertionError("expected a catalog error")
 
 
-def test_provisional_year_is_labeled_and_reviewed_year_is_not_pending(tmp_path):
-    refresh_published_years(
-        "32B100",
-        fetch=lambda url: b"32B100_2024_DSG_DV",
-        cache_dir=tmp_path,
-    )
-    download_queue(
-        "32B100",
-        [(2024, DISCHARGE_SUFFIX)],
-        fetch=lambda url: PROVISIONAL.encode(),
+# The details page as published from December 2026: periods, but no file links.
+DETAILS_PAGE = """
+<tr>
+  <td data-label="Parameter Name">
+      Discharge
+      <span class="badge bg-warning-subtle ms-2">
+          No data since 12/23/2006
+      </span>
+  </td>
+  <td data-label="Period of Record">
+      2004-01-14 - 2006-12-23
+  </td>
+</tr>
+<tr>
+  <td data-label="Parameter Name"> Gage Height </td>
+  <td data-label="Period of Record"> 2003-06-03 - 2006-12-23 </td>
+</tr>
+<tr>
+  <td data-label="Parameter Name"> Water Temp </td>
+  <td data-label="Period of Record"> 1999-06-03 - 2006-12-23 </td>
+</tr>
+"""
+
+
+def test_published_years_come_from_the_period_of_record():
+    assert parse_published_years(DETAILS_PAGE, "35B150") == {
+        "discharge_years": [2004, 2005, 2006, 2007],
+        "stage_years": [2003, 2004, 2005, 2006, 2007],
+    }
+
+
+def test_a_year_without_daily_values_does_not_block_later_years(tmp_path):
+    def fetch(url):
+        if "StationDetails" in url:
+            return DETAILS_PAGE.encode()
+        if "_2004_" in url:
+            raise EcologyFileMissing("no file")
+        if "_2005_" in url:
+            return b"DATE FLOW QUALITY\n10/01/2004   00:00   No Data   255\n"
+        return DISCHARGE.encode()
+
+    refresh_published_years("35B150", fetch=fetch, cache_dir=tmp_path)
+    years = [2004, 2005, 2006]
+    result = download_queue(
+        "35B150",
+        pending_downloads("35B150", years, DISCHARGE_SUFFIX, tmp_path),
+        pause_seconds=0,
+        fetch=fetch,
         cache_dir=tmp_path,
     )
 
-    assert year_record_status("32B100", 2024, tmp_path) == "provisional"
-    assert record_status({1, 8, 50}) == "reviewed"
-    assert pending_downloads("32B100", [2024], DISCHARGE_SUFFIX, cache_dir=tmp_path) == []
-    assert isinstance(load_cached_series("32B100", date(2023, 10, 1), date(2023, 10, 1), tmp_path), pd.DataFrame)
+    assert result.stopped_on is None
+    assert result.skipped == [(2004, DISCHARGE_SUFFIX), (2005, DISCHARGE_SUFFIX)]
+    assert len(result.saved) == 1
+    assert pending_downloads("35B150", years, DISCHARGE_SUFFIX, tmp_path) == []
+    assert read_index("35B150", tmp_path)["unavailable_discharge_years"] == [2004, 2005]
+
+
+def test_missing_days_are_not_read_as_zero_flow():
+    table = parse_daily_table(
+        "08/28/2023              0.00       151\n08/29/2023              0.00         1\n"
+    )
+
+    assert pd.isna(table["value"].iloc[0])
+    assert table["value"].iloc[1] == 0.0

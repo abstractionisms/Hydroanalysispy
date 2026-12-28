@@ -11,16 +11,13 @@ Or import and use:
     from hydrology.scripts.example_analysis import analyze_site
 """
 
-import pandas as pd
 import matplotlib.pyplot as plt
-from pathlib import Path
 
 # Import from our new package - no more duplicate code!
 from hydrology.core.logging_setup import setup_logging
-from hydrology.core.config import load_config, get_site_config
-from hydrology.core.paths import get_site_plot_dir, CONFIG_DIR
+from hydrology.core.paths import get_site_plot_dir
 from hydrology.data.usgs import fetch_discharge_data
-from hydrology.data.climate import fetch_climate_data, merge_discharge_climate
+from hydrology.data.climate import load_climate, merge_discharge_climate
 from hydrology.analysis.trends import (
     calculate_annual_means,
     analyze_trend,
@@ -57,13 +54,9 @@ def analyze_site(site_id: str, latitude: float, longitude: float,
 
     # 2. Fetch climate data using shared utility
     logger.info("Fetching climate data...")
-    climate = fetch_climate_data(
-        latitude, longitude,
-        pd.Timestamp(start_date), pd.Timestamp(end_date),
-        include_temp=True, include_precip=True
-    )
+    climate = load_climate(site_id, latitude, longitude, start_date, end_date).data
 
-    if climate is None:
+    if climate.empty:
         logger.error("Failed to fetch climate data")
         return
 

@@ -3,7 +3,7 @@ Hydrology Analysis Package
 
 A professional Python package for hydrological data analysis, featuring:
 - USGS NWIS data fetching and analysis
-- Climate correlation with Meteostat
+- Basin climate from PRISM
 - Stage-discharge rating curves
 - Trend analysis (Mann-Kendall, linear regression)
 - Visualization utilities

@@ -6,7 +6,6 @@ duplicate setup_logging() functions.
 """
 
 import logging
-from pathlib import Path
 from typing import Optional
 from .paths import get_log_path
 

@@ -22,6 +22,7 @@ from typing import Dict, List, Optional, Tuple, Any
 import numpy as np
 import pandas as pd
 from scipy import stats as sp_stats
+from scipy.optimize import minimize
 from dataclasses import dataclass
 
 from ..core.logging_setup import get_logger
@@ -42,6 +43,10 @@ class DistributionFit:
     quantiles: Dict[float, float]  # return period -> estimated flow
 
 
+# Years with fewer daily values than this are left out of low-flow frequency
+MIN_DAYS_PER_YEAR = 330
+
+
 def _log_pearson_type3_fit(data: np.ndarray) -> Optional[Tuple]:
     """
     Fit Log-Pearson Type III distribution per Bulletin 17C.
@@ -59,23 +64,27 @@ def _log_pearson_type3_fit(data: np.ndarray) -> Optional[Tuple]:
     return (skew_log, mean_log, std_log)
 
 
-def _lp3_quantile(params: Tuple, exceedance_prob: float) -> float:
-    """Compute LP3 quantile for a given exceedance probability."""
+def _lp3_quantile(params: Tuple, exceedance_prob):
+    """Compute LP3 quantiles for one or more exceedance probabilities."""
     skew, mean_log, std_log = params
+    # isf keeps precision for rare floods, where 1 - p would round.
+    freq_factor = sp_stats.pearson3.isf(exceedance_prob, skew)
+    return 10 ** (mean_log + freq_factor * std_log)
 
-    if abs(skew) < 0.001:
-        # Normal approximation for near-zero skew
-        z = sp_stats.norm.ppf(1 - exceedance_prob)
-        log_q = mean_log + z * std_log
-    else:
-        # Wilson-Hilferty approximation for Pearson III
-        k = skew / 6.0
-        z = sp_stats.norm.ppf(1 - exceedance_prob)
-        kz = k * z
-        freq_factor = z + (kz * z - 1) * k + (1/3) * (kz**2 - 6*kz + 1) * k**2 - (kz**2 + 1) * k**3 + kz * k**4 + (1/3) * k**5
-        log_q = mean_log + freq_factor * std_log
 
-    return 10 ** log_q
+_SCIPY_DISTRIBUTIONS = {
+    'gev': sp_stats.genextreme,
+    'gumbel': sp_stats.gumbel_r,
+    'lognormal': sp_stats.lognorm,
+    'pearson3': sp_stats.pearson3,
+}
+
+
+def flood_quantile(fit: DistributionFit, exceedance_prob):
+    """Flow with the given annual exceedance probability under a fitted model."""
+    if fit.name == 'lp3':
+        return _lp3_quantile(fit.params, exceedance_prob)
+    return _SCIPY_DISTRIBUTIONS[fit.name].isf(exceedance_prob, *fit.params)
 
 
 def fit_flood_frequency(
@@ -127,6 +136,35 @@ def fit_flood_frequency(
     return results
 
 
+def _gev_fit(peaks: np.ndarray) -> Tuple[float, float, float]:
+    """
+    Maximum likelihood GEV as SciPy's (shape, loc, scale).
+
+    The same search as scipy.stats.genextreme.fit, about 15 times faster, which
+    matters because the confidence range repeats it 500 times. It starts from
+    the Gumbel fit (zero shape); SciPy's own start can diverge on long records.
+    """
+    loc, scale = sp_stats.gumbel_r.fit(peaks)
+
+    def cost(params):
+        shape, location, log_width = params
+        z = (peaks - location) / np.exp(log_width)
+        if abs(shape) < 1e-8:
+            return len(peaks) * log_width + np.sum(z + np.exp(-z))
+        inside = 1 - shape * z
+        if inside.min() <= 0:
+            return np.inf
+        y = -np.log(inside) / shape
+        return len(peaks) * log_width + np.sum((1 - shape) * y + np.exp(-y))
+
+    found = minimize(cost, [0.0, loc, np.log(scale)], method="Nelder-Mead",
+                     options={"xatol": 1e-5, "fatol": 1e-6, "maxiter": 2000,
+                              "initial_simplex": [[0, loc, np.log(scale)], [0.1, loc, np.log(scale)],
+                                                  [0, loc + 0.1 * scale, np.log(scale)], [0, loc, np.log(scale) + 0.1]]})
+    shape, location, log_width = found.x
+    return float(shape), float(location), float(np.exp(log_width))
+
+
 def _fit_single_distribution(
     peaks: np.ndarray,
     dist_name: str,
@@ -144,7 +182,7 @@ def _fit_single_distribution(
     }
 
     if dist_name == 'gev':
-        params = sp_stats.genextreme.fit(peaks)
+        params = _gev_fit(peaks)
         log_likelihood = np.sum(sp_stats.genextreme.logpdf(peaks, *params))
         k = 3
         ks_stat, ks_p = sp_stats.kstest(peaks, 'genextreme', args=params)
@@ -169,19 +207,23 @@ def _fit_single_distribution(
             return None
         params = lp3_params
 
-        # Log-likelihood approximation for LP3
         log_peaks = np.log10(peaks[peaks > 0])
         skew, mean_log, std_log = params
-        log_likelihood = np.sum(sp_stats.norm.logpdf(log_peaks, mean_log, std_log))
+        # Convert the log10-space density to flow units so AIC is comparable
+        # with the models fitted to raw flows.
+        log_likelihood = np.sum(
+            sp_stats.pearson3.logpdf(log_peaks, skew, loc=mean_log, scale=std_log)
+            - np.log(peaks * np.log(10))
+        )
         k = 3
 
         # KS test on log-transformed data
-        ks_stat, ks_p = sp_stats.kstest(log_peaks, 'norm', args=(mean_log, std_log))
+        ks_stat, ks_p = sp_stats.kstest(
+            log_peaks, sp_stats.pearson3(skew, loc=mean_log, scale=std_log).cdf
+        )
 
-        quantiles = {}
-        for rp in return_periods:
-            p = 1 / rp  # exceedance probability
-            quantiles[rp] = _lp3_quantile(params, p)
+        exceedance = 1 / np.asarray(return_periods, dtype=float)
+        quantiles = dict(zip(return_periods, _lp3_quantile(params, exceedance).tolist()))
 
     elif dist_name == 'pearson3':
         params = sp_stats.pearson3.fit(peaks)
@@ -228,7 +270,7 @@ def estimate_return_periods(
     periods: List[float] = None,
     distribution: str = 'best',
     confidence_level: float = 0.95,
-    random_seed: Optional[int] = None,
+    random_seed: Optional[int] = 0,
 ) -> pd.DataFrame:
     """
     Estimate return period flows with confidence intervals.
@@ -238,6 +280,7 @@ def estimate_return_periods(
         periods: Return periods to estimate (years). Default: [2, 5, 10, 25, 50, 100]
         distribution: Distribution to use. 'best' selects by AIC.
         confidence_level: Confidence level for intervals (default 0.95)
+        random_seed: Fixed, so that the same peaks always give the same range
 
     Returns:
         DataFrame with columns: return_period, flow_cfs, lower_ci, upper_ci, distribution
@@ -340,6 +383,50 @@ def flood_frequency_diagnostics(peaks: np.ndarray, distribution: str = "lp3") ->
     return pd.DataFrame(rows)
 
 
+def n_day_mean_flow(daily_q: pd.Series, days: int = 7) -> pd.Series:
+    """
+    Trailing N-day average flow, only where all N calendar days are present.
+
+    Days on either side of a gap, or of a filtered-out season, are never
+    averaged together.
+    """
+    q = daily_q.dropna().sort_index()
+    q = q[~q.index.duplicated(keep="last")]
+    # Count calendar days, not 24-hour steps: local days are 23 or 25 hours long
+    # when daylight saving changes.
+    dates = q.index.tz_localize(None).normalize()
+    means = q.set_axis(dates).rolling(f"{days}D", min_periods=days).mean()
+    return means.set_axis(q.index)
+
+
+def _start_year(index: pd.DatetimeIndex, start_month: int) -> pd.Index:
+    """Calendar year in which each date's 12-month period starts."""
+    return index.year.where(index.month >= start_month, index.year - 1)
+
+
+def annual_n_day_low_flow(
+    daily_q: pd.Series,
+    days: int = 7,
+    months: Optional[List[int]] = None,
+    year_start_month: int = 1,
+) -> pd.Series:
+    """
+    Lowest N-day average flow in each year.
+
+    Args:
+        daily_q: Daily discharge series with a datetime index
+        days: Averaging duration in days
+        months: Restrict to these months; the whole window must fall inside them
+        year_start_month: 1 for calendar years, 10 for October-September years.
+            Years are labelled by the calendar year in which they start.
+    """
+    q = daily_q
+    if months is not None:
+        q = q[q.index.month.isin(months)]
+    means = n_day_mean_flow(q, days)
+    return means.groupby(_start_year(means.index, year_start_month)).min().dropna()
+
+
 def low_flow_frequency(
     daily_q: pd.Series,
     durations: List[int] = None,
@@ -372,17 +459,15 @@ def low_flow_frequency(
         logger.warning("Insufficient data for low-flow frequency (need 3+ years)")
         return {}
 
+    # A partial year can miss the low-flow season, so only use nearly whole ones
+    days_per_year = daily_q.groupby(_start_year(daily_q.index, 10)).size()
+    whole_years = days_per_year.index[days_per_year >= MIN_DAYS_PER_YEAR]
+
     # Calculate N-day rolling minimums by water year (Oct-Sep)
     annual_mins = {}
     for dur in durations:
-        rolling_mean = daily_q.rolling(window=dur, min_periods=dur).mean()
-
-        # Group by water year
-        water_year = rolling_mean.index.year.where(
-            rolling_mean.index.month >= 10,
-            rolling_mean.index.year - 1
-        )
-        yearly_min = rolling_mean.groupby(water_year).min().dropna()
+        yearly_min = annual_n_day_low_flow(daily_q, dur, year_start_month=10)
+        yearly_min = yearly_min[yearly_min.index.isin(whole_years)]
 
         if len(yearly_min) >= 5:
             annual_mins[f'{dur}d_min'] = yearly_min
@@ -405,38 +490,54 @@ def low_flow_frequency(
         if len(vals) < 5:
             continue
 
-        # For low-flow, we fit to the annual minimums directly
-        # Use LP3 (log-Pearson Type III) as standard
+        # Years that reach zero cannot enter a log fit. Fit the flowing years, then
+        # adjust for the share of dry years (conditional probability adjustment).
         log_vals = np.log10(vals[vals > 0])
-        if len(log_vals) < 5:
-            continue
-
-        mean_log = np.mean(log_vals)
-        std_log = np.std(log_vals, ddof=1)
-        skew_log = sp_stats.skew(log_vals, bias=False)
+        dry_share = float(np.mean(vals <= 0))
+        if len(log_vals) >= 5:
+            lp3_params = (sp_stats.skew(log_vals, bias=False), np.mean(log_vals), np.std(log_vals, ddof=1))
+        else:
+            lp3_params = None
 
         for rp in return_periods:
-            # For low-flow, we want the flow that is NOT exceeded
-            # P(Q < q) = 1/T, where T is return period
-            exceedance = 1 - 1/rp  # probability of exceeding (i.e., being above)
-
-            lp3_params = (skew_log, mean_log, std_log)
-            q_est = _lp3_quantile(lp3_params, exceedance)
+            # Low flows: the chance of a year falling below the estimate is 1/T
+            below = 1 / rp
+            if below <= dry_share:
+                q_est = 0.0
+            elif lp3_params is None:
+                continue
+            else:
+                below_if_flowing = (below - dry_share) / (1 - dry_share)
+                q_est = float(_lp3_quantile(lp3_params, 1 - below_if_flowing))
 
             estimates_rows.append({
                 'duration_days': dur,
                 'return_period': rp,
-                'flow_cfs': max(0, q_est),
+                'flow_cfs': q_est,
             })
 
             if dur == 7 and rp == 10:
-                q7_10 = max(0, q_est)
+                q7_10 = q_est
 
     return {
         'annual_mins': annual_mins_df,
         'estimates': pd.DataFrame(estimates_rows) if estimates_rows else pd.DataFrame(),
         '7q10': q7_10,
     }
+
+
+def low_flow_fit_is_poor(result: Dict[str, Any]) -> bool:
+    """
+    Whether the 7Q10 lies far from the lowest tenth of the years it came from.
+
+    That happens when a few years belong to another regime, such as before a
+    minimum flow was required below a dam. Needs 20 years to tell.
+    """
+    lows = result["annual_mins"].get("7d_min", pd.Series(dtype=float)).dropna()
+    if len(lows) < 20 or not result.get("7q10"):
+        return False
+    tenth = float(lows.quantile(0.1))
+    return abs(result["7q10"] - tenth) > max(0.5 * tenth, 1)
 
 
 def get_plotting_positions(peaks: np.ndarray) -> pd.DataFrame:

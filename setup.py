@@ -34,9 +34,6 @@ optional_requirements = {
         'black>=23.0.0',
         'flake8>=6.0.0',
     ],
-    'dashboard': [
-        'streamlit==1.34.0',
-    ],
     'visualization': [
         'adjustText>=0.8.0',
     ],

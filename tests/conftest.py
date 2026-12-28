@@ -8,7 +8,6 @@ analysis, and visualization modules.
 import pytest
 import pandas as pd
 import numpy as np
-from datetime import datetime, timedelta
 from pathlib import Path
 
 
@@ -103,43 +102,6 @@ def sample_inventory_df():
 
 
 @pytest.fixture
-def sample_waterml_response():
-    """Sample WaterML XML response for testing parsing."""
-    return '''<?xml version="1.0" encoding="UTF-8"?>
-<ns1:timeSeriesResponse xmlns:ns1="http://www.cuahsi.org/waterML/1.1/">
-    <ns1:timeSeries>
-        <ns1:values>
-            <ns1:value dateTime="2020-01-01T00:00:00.000">100.0</ns1:value>
-            <ns1:value dateTime="2020-01-02T00:00:00.000">105.0</ns1:value>
-            <ns1:value dateTime="2020-01-03T00:00:00.000">98.0</ns1:value>
-            <ns1:value dateTime="2020-01-04T00:00:00.000">110.0</ns1:value>
-            <ns1:value dateTime="2020-01-05T00:00:00.000">115.0</ns1:value>
-        </ns1:values>
-    </ns1:timeSeries>
-</ns1:timeSeriesResponse>'''
-
-
-@pytest.fixture
-def sample_json_response():
-    """Sample USGS JSON response for testing parsing."""
-    return {
-        "value": {
-            "timeSeries": [{
-                "values": [{
-                    "value": [
-                        {"value": "100.0", "dateTime": "2020-01-01T00:00:00.000"},
-                        {"value": "105.0", "dateTime": "2020-01-02T00:00:00.000"},
-                        {"value": "98.0", "dateTime": "2020-01-03T00:00:00.000"},
-                        {"value": "110.0", "dateTime": "2020-01-04T00:00:00.000"},
-                        {"value": "115.0", "dateTime": "2020-01-05T00:00:00.000"}
-                    ]
-                }]
-            }]
-        }
-    }
-
-
-@pytest.fixture
 def project_root():
     """Return the project root directory."""
     return Path(__file__).parent.parent
@@ -151,3 +113,11 @@ def temp_cache_dir(tmp_path):
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     return cache_dir
+
+
+@pytest.fixture(autouse=True)
+def separate_series_store(tmp_path, monkeypatch):
+    """Keep tests away from the real local copies."""
+    from hydrology.data import series_store
+
+    monkeypatch.setattr(series_store, "STORE_DIR", tmp_path / "series")

@@ -15,7 +15,7 @@ try:
 except ImportError:
     YAML_AVAILABLE = False
 
-from .paths import get_config_path, CONFIG_DIR
+from .paths import get_config_path
 from .logging_setup import get_logger
 
 logger = get_logger(__name__)

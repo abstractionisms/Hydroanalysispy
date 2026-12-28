@@ -28,14 +28,29 @@ def test_basemap_stops_at_esri_native_zoom():
 
 
 def test_dashboard_maps_use_shared_basemap():
-    paths = [
-        "hydrology/visualization/map_utils.py",
-        "hydrology/app/page_modules/overview.py",
-        "hydrology/app/page_modules/reach_analysis.py",
-        "hydrology/app/page_modules/advanced.py",
-        "spokane_flood_explorer.py",
-    ]
-    for rel in paths:
-        text = (ROOT / rel).read_text(encoding="utf-8")
+    for path in [*(ROOT / "hydrology").rglob("*.py"), ROOT / "spokane_flood_explorer.py"]:
+        text = path.read_text(encoding="utf-8")
         assert "CartoDB" not in text
-        assert "add_basemap" in text
+        if "folium.Map(" in text:
+            assert "add_basemap" in text, path.name
+
+
+def test_condition_colors_differ_for_every_class():
+    from hydrology.visualization.map_utils import UNKNOWN_COLOR, get_condition_color, get_condition_label
+
+    percentiles = [5, 17.5, 50, 82.5, 95]
+    assert len({get_condition_color(p) for p in percentiles} | {UNKNOWN_COLOR}) == 6
+    assert [get_condition_label(p) for p in percentiles] == [
+        "Much Below Normal", "Below Normal", "Normal", "Above Normal", "Much Above Normal"]
+    assert get_condition_color(None) == UNKNOWN_COLOR
+
+
+def test_basin_and_ring_let_clicks_reach_the_gages():
+    from shapely.geometry import box
+
+    from hydrology.visualization.map_utils import base_map, basin_layer, selected_layer
+
+    m = base_map([47, -117], 8)
+    basin_layer(box(-118, 47, -117, 48)).add_to(m)
+    selected_layer({"latitude": 47.5, "longitude": -117.5}).add_to(m)
+    assert m.get_root().render().count('"interactive": false') == 2

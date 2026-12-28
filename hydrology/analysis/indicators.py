@@ -17,7 +17,7 @@ Example:
     >>> print(f"Current drought status: {current_status}")
 """
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List
 import numpy as np
 import pandas as pd
 from scipy import stats as sp_stats
@@ -146,6 +146,16 @@ def _fit_gamma_and_standardize(values: np.ndarray) -> np.ndarray:
     return result
 
 
+def _by_month(daily: pd.Series, how: str) -> pd.Series:
+    """Monthly 'sum' or 'mean', only for months with at least 90% of their days.
+
+    A month that has only just begun would otherwise look extremely dry.
+    """
+    months = daily.resample('ME')
+    count = months.count()
+    return months.agg(how).where(count >= 0.9 * count.index.days_in_month)
+
+
 def calculate_spi(
     precip: pd.Series,
     windows: List[int] = None,
@@ -173,12 +183,12 @@ def calculate_spi(
     # Resample to monthly totals if daily
     freq = pd.infer_freq(precip.index)
     if freq and freq.startswith('D'):
-        monthly = precip.resample('ME').sum()
+        monthly = _by_month(precip, 'sum')
     elif freq and (freq.startswith('M') or freq.startswith('ME')):
         monthly = precip
     else:
         # Assume daily
-        monthly = precip.resample('ME').sum()
+        monthly = _by_month(precip, 'sum')
 
     results = {}
 
@@ -237,7 +247,7 @@ def calculate_sri(
         return pd.DataFrame()
 
     # Monthly mean discharge
-    monthly = streamflow.resample('ME').mean()
+    monthly = _by_month(streamflow, 'mean')
 
     results = {}
 
@@ -297,7 +307,7 @@ def calculate_baseflow_index_timeseries(
         logger.warning("Insufficient data for BFI timeseries")
         return pd.DataFrame()
 
-    df = lyne_hollick_filter(daily_q, alpha=alpha, passes=1).components.copy()
+    df = lyne_hollick_filter(daily_q, alpha=alpha).components.copy()
 
     # Rolling BFI
     rolling_total = df['total_flow'].rolling(window=window_days, min_periods=window_days//2).sum()
@@ -305,70 +315,3 @@ def calculate_baseflow_index_timeseries(
     df['bfi'] = (rolling_base / rolling_total).clip(0, 1)
 
     return df
-
-
-def get_seasonal_anomaly(
-    daily_q: pd.Series,
-    reference_years: int = 10,
-) -> pd.DataFrame:
-    """
-    Compute seasonal flow anomaly comparing recent year to historical norms.
-
-    Args:
-        daily_q: Daily discharge series (multiple years)
-        reference_years: Number of years for baseline computation
-
-    Returns:
-        DataFrame with columns: doy, current_year_flow, historical_median,
-        anomaly_pct, percentile
-    """
-    daily_q = daily_q.dropna()
-    if len(daily_q) < 365 * 3:
-        return pd.DataFrame()
-
-    df = pd.DataFrame({
-        'q': daily_q.values,
-        'doy': daily_q.index.dayofyear,
-        'year': daily_q.index.year,
-    }, index=daily_q.index)
-
-    current_year = df['year'].max()
-
-    # Historical reference (excluding current year)
-    hist = df[df['year'] != current_year]
-    current = df[df['year'] == current_year]
-
-    if hist.empty or current.empty:
-        return pd.DataFrame()
-
-    # Historical stats by day of year
-    hist_stats = hist.groupby('doy')['q'].agg(['median', 'mean', 'std']).rename(
-        columns={'median': 'historical_median', 'mean': 'historical_mean', 'std': 'historical_std'}
-    )
-
-    # Current year values
-    current_daily = current.groupby('doy')['q'].mean().rename('current_year_flow')
-
-    result = pd.merge(hist_stats, current_daily, left_index=True, right_index=True, how='inner')
-
-    # Anomaly as percent of median
-    result['anomaly_pct'] = (
-        (result['current_year_flow'] - result['historical_median'])
-        / result['historical_median'] * 100
-    ).replace([np.inf, -np.inf], np.nan)
-
-    # Percentile of current flow in historical distribution
-    percentiles = []
-    for doy in result.index:
-        hist_vals = hist[hist['doy'] == doy]['q'].values
-        curr_val = result.loc[doy, 'current_year_flow']
-        if len(hist_vals) > 5:
-            pctile = sp_stats.percentileofscore(hist_vals, curr_val)
-            percentiles.append(pctile)
-        else:
-            percentiles.append(np.nan)
-
-    result['percentile'] = percentiles
-    result.index.name = 'doy'
-
-    return result.reset_index()

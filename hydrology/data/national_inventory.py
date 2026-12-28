@@ -14,18 +14,16 @@ Example:
     >>> pnw_sites = sites_df[sites_df['huc2'] == '17']
 """
 
-import time
 import json
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Optional, List, Dict, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
-import requests
 
 from ..core.logging_setup import get_logger
 from ..core.paths import CACHE_DIR, ensure_dir
 from ..core.huc_regions import HUC2_REGIONS, CONUS_REGIONS
+from .usgs_api import get_items
 
 logger = get_logger(__name__)
 
@@ -35,8 +33,8 @@ INVENTORY_CACHE_FILE = NATIONAL_CACHE_DIR / 'all_sites.parquet'
 METADATA_FILE = NATIONAL_CACHE_DIR / 'inventory_metadata.json'
 CACHE_EXPIRY_DAYS = 7
 
-# USGS Site Service
-SITE_SERVICE_URL = "https://waterservices.usgs.gov/nwis/site/"
+# Gages with daily discharge this recent count as active
+ACTIVE_WITHIN_DAYS = 183
 
 
 def get_national_inventory(force_refresh: bool = False) -> pd.DataFrame:
@@ -78,27 +76,6 @@ def get_national_inventory(force_refresh: bool = False) -> pd.DataFrame:
         _save_inventory_cache(df)
 
     return df
-
-
-def get_region_inventory(huc2: str, force_refresh: bool = False) -> pd.DataFrame:
-    """
-    Get inventory for a specific HUC-2 region.
-
-    Args:
-        huc2: HUC-2 region code (e.g., '17' for Pacific Northwest)
-        force_refresh: Force re-download
-
-    Returns:
-        DataFrame with sites in the specified region
-    """
-    # Try loading from full cache first
-    full_df = get_national_inventory(force_refresh=force_refresh)
-
-    if not full_df.empty:
-        return full_df[full_df['huc2'] == huc2.zfill(2)]
-
-    # Fallback: fetch just this region
-    return _fetch_region_sites(huc2)
 
 
 def get_inventory_summary() -> Dict[str, Any]:
@@ -234,95 +211,43 @@ def _fetch_region_sites(huc2: str) -> pd.DataFrame:
     Returns:
         DataFrame with site data for the region
     """
-    params = {
-        'format': 'rdb',
-        'huc': huc2.zfill(2),
-        'siteType': 'ST',  # Stream sites
-        'siteStatus': 'active',
-        'hasDataTypeCd': 'dv',  # Has daily values
-        'parameterCd': '00060',  # Discharge
-    }
-
+    active_since = (datetime.now() - timedelta(days=ACTIVE_WITHIN_DAYS)).strftime('%Y-%m-%dT00:00:00Z')
     try:
-        response = requests.get(SITE_SERVICE_URL, params=params, timeout=60)
-        response.raise_for_status()
-
-        df = _parse_site_rdb(response.text)
-
-        if not df.empty:
-            df['huc2'] = huc2.zfill(2)
-
-        return df
-
-    except requests.RequestException as e:
-        logger.error(f"HTTP error fetching HUC-2 {huc2}: {e}")
+        records = get_items(
+            "combined-metadata",
+            **{
+                "filter-lang": "cql-text",
+                "filter": (
+                    f"hydrologic_unit_code LIKE '{huc2.zfill(2)}%' AND parameter_code = '00060' "
+                    f"AND statistic_id = '00003' AND site_type_code = 'ST' AND end >= '{active_since}'"
+                ),
+            },
+            skipGeometry="false",
+        )
+    except Exception as e:
+        logger.error(f"Failed to fetch HUC-2 {huc2}: {e}")
         return pd.DataFrame()
+    return _sites_frame(records, huc2.zfill(2))
 
 
-def _parse_site_rdb(rdb_text: str) -> pd.DataFrame:
-    """Parse USGS RDB format for site inventory."""
-    lines = rdb_text.strip().split('\n')
-
-    # Find header line (first non-comment line)
-    headers = []
-    data_start = 0
-
-    for i, line in enumerate(lines):
-        if line.startswith('#'):
-            continue
-        if not headers:
-            headers = [h.strip() for h in line.split('\t')]
-            continue
-        # Skip format line
-        if any(c in line for c in ['s', 'd', 'n']) and '\t' in line:
-            if all(part.strip().replace('s', '').replace('d', '').replace('n', '').isdigit()
-                   for part in line.split('\t') if part.strip()):
-                continue
-        data_start = i
-        break
-
-    if not headers:
-        return pd.DataFrame()
-
-    # Parse data
-    records = []
-    for line in lines[data_start:]:
-        if not line or line.startswith('#'):
-            continue
-        values = line.split('\t')
-        if len(values) >= len(headers):
-            records.append(dict(zip(headers, values[:len(headers)])))
-
-    if not records:
-        return pd.DataFrame()
-
-    df = pd.DataFrame(records)
-
-    # Standardize column names
-    column_map = {
-        'site_no': 'site_id',
-        'station_nm': 'site_name',
-        'dec_lat_va': 'latitude',
-        'dec_long_va': 'longitude',
-        'huc_cd': 'huc_cd',
-        'state_cd': 'state_cd',
-        'drain_area_va': 'drainage_area',
-        'begin_date': 'begin_date',
-        'end_date': 'end_date',
-        'data_type_cd': 'data_type_cd',
-    }
-
-    result = pd.DataFrame()
-    for old_col, new_col in column_map.items():
-        if old_col in df.columns:
-            result[new_col] = df[old_col]
-
-    # Convert numeric columns
-    for col in ['latitude', 'longitude', 'drainage_area']:
-        if col in result.columns:
-            result[col] = pd.to_numeric(result[col], errors='coerce')
-
-    return result
+def _sites_frame(records: List[Dict[str, Any]], huc2: str) -> pd.DataFrame:
+    """One row per gage from its daily-discharge series records."""
+    raw = pd.DataFrame(records)
+    if raw.empty:
+        return raw
+    raw = raw.sort_values('begin').drop_duplicates('monitoring_location_number')
+    return pd.DataFrame({
+        'site_id': raw['monitoring_location_number'],
+        'site_name': raw['monitoring_location_name'],
+        'latitude': raw['latitude'],
+        'longitude': raw['longitude'],
+        'huc_cd': raw['hydrologic_unit_code'],
+        'state_cd': raw['state_code'],
+        'drainage_area': pd.to_numeric(raw['drainage_area'], errors='coerce'),
+        'begin_date': raw['begin'].str[:10],
+        'end_date': raw['end'].str[:10],
+        'huc2': huc2,
+    }).reset_index(drop=True)
 
 
 def search_sites(

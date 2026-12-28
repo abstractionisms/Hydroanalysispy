@@ -46,3 +46,14 @@ def test_compare_baseflow_methods_flags_large_disagreement():
     assert {"lyne_hollick_bfi", "eckhardt_bfi", "bfi_difference", "agreement"}.issubset(comparison)
     assert comparison["agreement"] in {"strong", "moderate", "weak"}
     assert comparison["bfi_difference"] >= 0
+
+
+def test_each_lyne_hollick_pass_removes_more_quickflow():
+    """Later passes filter the previous baseflow, so BFI can only fall."""
+    rng = np.random.default_rng(0)
+    flow = pd.Series(100 + 400 * (rng.random(400) > 0.9) + rng.random(400) * 20,
+                     index=pd.date_range("2020-01-01", periods=400))
+
+    bfi = [lyne_hollick_filter(flow, passes=n).bfi for n in (1, 2, 3)]
+
+    assert bfi[0] > bfi[1] > bfi[2]

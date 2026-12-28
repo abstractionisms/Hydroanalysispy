@@ -8,7 +8,7 @@ into any layout you want.
 Available plots (27 total):
 - anomaly: Recent decade vs historical monthly averages (Q, T, P)
 - hexbin_temp: Discharge vs Temperature hexbin (log scale with counts)
-- lagged_precip: Monthly avg discharge vs lagged precipitation
+- lagged_precip: Monthly mean flow vs monthly precipitation total
 - timeseries: Recent discharge time series (log scale)
 - flow_duration: Flow duration curve
 - correlation_matrix: Correlation heatmap
@@ -25,8 +25,8 @@ Available plots (27 total):
 - rating_curve: Stage-discharge power-law fit
 - flood_frequency: Log-Pearson Type III flood frequency
 - 7q10_analysis: 7Q10 low flow frequency analysis
-- lag_correlation: P-Q lag correlation (0-30 days)
-- anomaly_detection: Rolling mean +/- 2 sigma outliers
+- lag_correlation: Days from precipitation to rising flow
+- anomaly_detection: Days outside the rolling usual range
 - cumulative_departure: Cumulative departure from mean
 - spectral_analysis: FFT-based periodicity detection
 - reach_comparison: Reach comparison (gaining/losing shading + trend)
@@ -52,17 +52,31 @@ import matplotlib.ticker as mticker
 import seaborn as sns
 import calendar
 from scipy import stats
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 
+from ..analysis.baseflow import lyne_hollick_filter
+from ..analysis.frequency import (
+    MIN_DAYS_PER_YEAR,
+    annual_n_day_low_flow,
+    fit_flood_frequency,
+    flood_quantile,
+    get_plotting_positions,
+    low_flow_fit_is_poor,
+    low_flow_frequency,
+    n_day_mean_flow,
+)
+from ..core import columns
 from ..core.logging_setup import get_logger
+from .registry import PlotSpec, as_legacy_dict, index_specs
 
 logger = get_logger(__name__)
 
 # Default configuration
 DEFAULT_CONFIG = {
-    'discharge_col': 'Discharge_cfs',
-    'temp_col': 'Temp_C',
-    'precip_col': 'Precip_mm',
+    'discharge_col': columns.DISCHARGE,
+    'stage_col': columns.STAGE,
+    'temp_col': columns.TEMPERATURE,
+    'precip_col': columns.PRECIPITATION,
     'plot_years': 3,
     'recent_decade_years': 10,
     'hexbin_gridsize': 30,
@@ -89,13 +103,66 @@ def _plot_placeholder(ax, message="Plot N/A"):
     ax.set_yticks([])
 
 
-def _get_significance_stars(pval, levels=[0.001, 0.01, 0.05]):
-    """Get significance stars based on p-value."""
-    if pval is None or pd.isna(pval): return ""
-    if pval < levels[0]: return "***"
-    if pval < levels[1]: return "**"
-    if pval < levels[2]: return "*"
-    return ""
+def _log_flow_axis(ax):
+    """Log flow axis labelled in plain numbers (0.05, 1, 20,000)."""
+    ax.set_yscale('log')
+    ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda value, _: f'{value:,.10g}'))
+
+    def between_decades(value, _):
+        low, high = ax.get_ylim()
+        narrow = high / low < 100
+        return f'{value:,.10g}' if narrow and f'{value:e}'[0] in '25' else ''
+
+    ax.yaxis.set_minor_formatter(mticker.FuncFormatter(between_decades))
+
+
+def _number(value: float) -> str:
+    """Three significant digits, without 1.41e+03."""
+    return f'{value:,.0f}' if abs(value) >= 100 else f'{value:.3g}'
+
+
+def _flow_line(flow: pd.Series) -> pd.Series:
+    """Daily flow for a log axis: the line breaks at missing days and dry days."""
+    daily = flow.dropna().resample('D').mean()
+    return daily.where(daily > 0)
+
+
+def _mark_dry_days(ax, flow: pd.Series):
+    """Mark days with no flow along the bottom edge, since a log axis cannot show 0."""
+    dry = flow.index[flow == 0]
+    if len(dry):
+        ax.plot(dry, np.full(len(dry), 0.012), '|', color='#c98b4a', markersize=8,
+                transform=ax.get_xaxis_transform(), label=f'No flow ({len(dry):,} days)')
+
+
+def _month_labels(flow: pd.Series) -> list:
+    """Month names, with the share of days without flow under months where the river stops."""
+    dry = (flow.dropna() == 0).groupby(flow.dropna().index.month).mean()
+    return [
+        calendar.month_abbr[m] + (f'\n{dry.get(m, 0):.0%}' if dry.get(m, 0) >= 0.005 else '')
+        for m in range(1, 13)
+    ]
+
+
+def _month_axis_label(flow: pd.Series) -> str:
+    return 'Month, with share of days without flow' if (flow == 0).any() else 'Month'
+
+
+def _plot_year_trend(ax, years, values, unit: str) -> str:
+    """Draw the straight-line trend over years and return a phrase for the title.
+
+    The trend is only called increasing or decreasing when it stands out from
+    year-to-year scatter (p < 0.05).
+    """
+    years, values = np.asarray(years, dtype=float), np.asarray(values, dtype=float)
+    if len(years) < 10 or np.mean(values == 0) > 0.5:
+        return 'too few years with flow to judge a trend' if len(years) >= 10 else 'under 10 years, no trend drawn'
+    fit = stats.linregress(years, values)
+    ax.plot(years, fit.intercept + fit.slope * years, 'k--', lw=2,
+            label=f"{'+' if fit.slope > 0 else ''}{_number(fit.slope)} {unit} per year (p={fit.pvalue:.2g})".replace('  ', ' '))
+    if fit.pvalue >= 0.05:
+        return 'no clear trend'
+    return 'increasing' if fit.slope > 0 else 'decreasing'
 
 
 # ============================================================================
@@ -190,7 +257,7 @@ def plot_anomaly(ax, df_merged: pd.DataFrame = None, config: Dict[str, Any] = No
         color_t = 'tab:red'
         color_p = 'tab:green'
 
-        ax2.set_ylabel(f"Avg {PLOT_LABELS[TEMP_COL]} (red) / {PLOT_LABELS[PRECIP_COL]} (green)", color='black')
+        ax2.set_ylabel(f"{PLOT_LABELS[TEMP_COL]} (red), {PLOT_LABELS[PRECIP_COL]} per day (green)")
         ln4 = ax2.plot(months_num, monthly_stats['t_mean_overall'], color=color_t, linestyle='--', label='Overall Avg T')
         ax2.fill_between(months_num,
                           monthly_stats['t_mean_overall'] - monthly_stats['t_std_overall'],
@@ -198,13 +265,8 @@ def plot_anomaly(ax, df_merged: pd.DataFrame = None, config: Dict[str, Any] = No
                           color=color_t, alpha=0.15)
         ln5 = ax2.plot(months_num, monthly_stats['t_mean_decade'], color=color_t, linestyle=':', marker='.', markersize=4, label=f'{decade_label} T')
 
-        ln7 = ax2.plot(months_num, monthly_stats['p_mean_overall'], color='black', linestyle='--', label='Overall Avg P')
-        p_std_lower = (monthly_stats['p_mean_overall'] - monthly_stats['p_std_overall']).clip(lower=0)
-        p_std_upper = monthly_stats['p_mean_overall'] + monthly_stats['p_std_overall']
-        ax2.fill_between(months_num, p_std_lower, p_std_upper, color=color_p, alpha=0.15)
-        ln8 = ax2.plot(months_num, monthly_stats['p_mean_decade'], color='black', linestyle=':', marker='x', markersize=4, label=f'{decade_label} P')
-
-        ax2.tick_params(axis='y', labelcolor='black')
+        ln7 = ax2.plot(months_num, monthly_stats['p_mean_overall'], color=color_p, linestyle='--', label='Overall Avg P')
+        ln8 = ax2.plot(months_num, monthly_stats['p_mean_decade'], color=color_p, linestyle=':', marker='x', markersize=4, label=f'{decade_label} P')
 
         ax.set_title(plot_title)
 
@@ -214,9 +276,8 @@ def plot_anomaly(ax, df_merged: pd.DataFrame = None, config: Dict[str, Any] = No
         handles.extend([
             plt.Rectangle((0, 0), 1, 1, fc=color_q, alpha=0.15),
             plt.Rectangle((0, 0), 1, 1, fc=color_t, alpha=0.15),
-            plt.Rectangle((0, 0), 1, 1, fc=color_p, alpha=0.15)
         ])
-        labels.extend(['Overall Q ± 1σ', 'Overall T ± 1σ', 'Overall P ± 1σ'])
+        labels.extend(['Overall Q ± 1σ', 'Overall T ± 1σ'])
         ax.legend(handles, labels, loc='best', fontsize='xx-small', ncol=2)
 
     except Exception as e:
@@ -258,6 +319,10 @@ def plot_hexbin(ax, df_merged: pd.DataFrame = None, analysis_results: Dict = Non
 
     try:
         df_plot = df_merged[[x_col, y_col]].dropna()
+        # Flow spans orders of magnitude, so its axis is logarithmic too
+        log_flow = y_col == cfg['discharge_col']
+        if log_flow:
+            df_plot = df_plot[df_plot[y_col] > 0]
 
         if not df_plot.empty:
             hexbin_args = {
@@ -268,15 +333,19 @@ def plot_hexbin(ax, df_merged: pd.DataFrame = None, analysis_results: Dict = Non
             }
             if use_log_scale:
                 hexbin_args['bins'] = 'log'
+            if log_flow:
+                hexbin_args['yscale'] = 'log'
 
             hb = ax.hexbin(df_plot[x_col], df_plot[y_col], **hexbin_args)
-            ax.set_title(plot_title)
+            if log_flow:
+                _log_flow_axis(ax)
+            ax.set_title(f"Daily {y_label} vs. {x_label}")
             ax.set_xlabel(x_label)
             ax.set_ylabel(y_label)
             ax.grid(True, linestyle='--', alpha=0.4)
 
             cb = plt.colorbar(hb, ax=ax)
-            cb.set_label('Log(Count in Bin)' if use_log_scale else 'Count in Bin')
+            cb.set_label('Number of days')
 
             if add_counts:
                 counts = hb.get_array()
@@ -289,13 +358,9 @@ def plot_hexbin(ax, df_merged: pd.DataFrame = None, analysis_results: Dict = Non
             # Add correlation info
             if analysis_results and analysis_results.get('corr_matrix') is not None:
                 corr_matrix = analysis_results['corr_matrix']
-                p_values = analysis_results.get('p_values', {})
                 if x_col in corr_matrix.columns and y_col in corr_matrix.index:
                     r_val = corr_matrix.loc[y_col, x_col]
-                    pair_key = tuple(sorted((x_col, y_col)))
-                    p_val = p_values.get(pair_key, np.nan)
-                    stars = _get_significance_stars(p_val)
-                    corr_info = f"Daily R = {r_val:.2f}{stars}"
+                    corr_info = f"Daily R = {r_val:.2f}"
                     ax.text(0.02, 0.98, corr_info, transform=ax.transAxes, fontsize=9,
                             ha='left', va='top', bbox=dict(boxstyle='round,pad=0.3', fc='white', alpha=0.7))
         else:
@@ -310,82 +375,54 @@ def plot_hexbin(ax, df_merged: pd.DataFrame = None, analysis_results: Dict = Non
 # PLOT 3: MONTHLY LAGGED SCATTER (Q vs Lagged Precip)
 # ============================================================================
 
-def plot_monthly_lagged_scatter(ax, df_merged: pd.DataFrame = None, analysis_results: Dict = None,
-                                config: Dict[str, Any] = None, **kwargs):
+def plot_monthly_lagged_scatter(ax, df_merged: pd.DataFrame = None, config: Dict[str, Any] = None, **kwargs):
     """
-    Plot monthly average discharge vs lagged precipitation.
+    Plot each month's mean discharge against that month's total precipitation.
+
+    Months far above the rest at low precipitation are living on snowmelt or
+    groundwater rather than rain.
 
     Args:
         ax: Matplotlib axis
         df_merged: Merged data
-        analysis_results: Dict with lagged correlation results
         config: Optional configuration
     """
     cfg = {**DEFAULT_CONFIG, **(config or {})}
-
-    DISCHARGE_COL = cfg['discharge_col']
-    PRECIP_COL = cfg['precip_col']
-    N_ANNOTATIONS = cfg['n_scatter_annotations']
-
-    lagged_precip_col = f'{PRECIP_COL}_lag1'
-    plot_title = f"Monthly Avg {PLOT_LABELS[DISCHARGE_COL]} vs. Monthly Avg Previous Day Precip"
+    DISCHARGE_COL, PRECIP_COL = cfg['discharge_col'], cfg['precip_col']
+    title = "Monthly Flow vs Monthly Precipitation"
 
     if df_merged is None or df_merged.empty:
-         _plot_placeholder(ax, f"{plot_title}\nData N/A")
-         return
+        _plot_placeholder(ax, f"{title}\nData N/A")
+        return
+    if not all(c in df_merged.columns for c in [DISCHARGE_COL, PRECIP_COL]):
+        _plot_placeholder(ax, f"{title}\nRequired columns missing")
+        return
 
     try:
-        df_plot = df_merged.copy()
-        if not all(c in df_plot.columns for c in [DISCHARGE_COL, PRECIP_COL]):
-             _plot_placeholder(ax, f"{plot_title}\nRequired columns missing")
-             return
+        months = df_merged[[DISCHARGE_COL, PRECIP_COL]].dropna().resample('ME')
+        monthly = pd.DataFrame({
+            'flow': months[DISCHARGE_COL].mean(), 'precip': months[PRECIP_COL].sum(),
+        })[months[PRECIP_COL].count() >= 25]
+        monthly = monthly[monthly['flow'] > 0]
+        if monthly.empty:
+            _plot_placeholder(ax, f"{title}\nNo Complete Months")
+            return
 
-        df_plot[lagged_precip_col] = df_plot[PRECIP_COL].shift(1)
-        df_plot = df_plot.dropna(subset=[DISCHARGE_COL, lagged_precip_col])
-
-        if not df_plot.empty:
-            df_plot.index = pd.to_datetime(df_plot.index)
-            monthly_avg = df_plot[[DISCHARGE_COL, lagged_precip_col]].resample('ME').mean().dropna()
-            monthly_avg['Month'] = monthly_avg.index.month
-
-            if not monthly_avg.empty:
-                sns.scatterplot(data=monthly_avg, x=lagged_precip_col, y=DISCHARGE_COL,
-                                hue='Month', palette='viridis', s=50, ax=ax, legend='full')
-
-                ax.set_title(plot_title)
-                ax.set_xlabel(f"Avg Previous Day Precip (mm)")
-                ax.set_ylabel(f"Avg {PLOT_LABELS[DISCHARGE_COL]}")
-                ax.grid(True, linestyle='--', alpha=0.6)
-
-                handles, labels = ax.get_legend_handles_labels()
-                month_names = [calendar.month_abbr[int(label)] for label in labels[1:]]
-                ax.legend(handles=handles[1:], labels=month_names, title='Month', fontsize='small', ncol=2)
-
-                # Annotate top N
-                top_n = monthly_avg.nlargest(N_ANNOTATIONS, DISCHARGE_COL)
-                for idx, row in top_n.iterrows():
-                    ax.annotate(f'{idx.strftime("%Y-%m")}',
-                                xy=(row[lagged_precip_col], row[DISCHARGE_COL]),
-                                xytext=(5, -5), textcoords='offset points',
-                                ha='left', va='top', fontsize=7, color='black',
-                                bbox=dict(boxstyle='round,pad=0.1', fc='yellow', alpha=0.5, ec='none'))
-
-                # Add lag correlation info
-                if analysis_results:
-                    lag_corr = analysis_results.get('lagged_precip_corr')
-                    lag_p = analysis_results.get('lagged_precip_p')
-                    if lag_corr is not None and lag_p is not None:
-                        lag_info = f"Daily Lag-1 Corr: R={lag_corr:.2f} (p={lag_p:.3f})"
-                        ax.text(0.02, 0.98, lag_info, transform=ax.transAxes, fontsize=9,
-                                ha='left', va='top', bbox=dict(boxstyle='round,pad=0.3', fc='white', alpha=0.7))
-            else:
-                 _plot_placeholder(ax, f"{plot_title}\nNo Monthly Data")
-        else:
-            _plot_placeholder(ax, f"{plot_title}\nNo Lagged Data")
+        # A cyclic palette keeps December next to January
+        points = ax.scatter(monthly['precip'], monthly['flow'], c=monthly.index.month,
+                            cmap='twilight_shifted', vmin=0.5, vmax=12.5, s=35,
+                            edgecolors='white', linewidths=0.4)
+        bar = plt.colorbar(points, ax=ax, ticks=range(1, 13))
+        bar.ax.set_yticklabels([calendar.month_abbr[m] for m in range(1, 13)])
+        _log_flow_axis(ax)
+        ax.set_title(title)
+        ax.set_xlabel('Precipitation in the month (mm)')
+        ax.set_ylabel(f'Mean {PLOT_LABELS[DISCHARGE_COL]}')
+        ax.grid(True, linestyle='--', alpha=0.4)
 
     except Exception as e:
-        logger.error(f"Monthly lagged scatter plot error: {e}")
-        _plot_placeholder(ax, f"Error plotting\n{plot_title}")
+        logger.error(f"Monthly precipitation scatter plot error: {e}")
+        _plot_placeholder(ax, f"Error plotting\n{title}")
 
 
 # ============================================================================
@@ -416,34 +453,38 @@ def plot_timeseries(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = None
         end_plot_date = df_q.index.max()
         start_plot_date = end_plot_date - pd.DateOffset(years=PLOT_YEARS)
         df_plot = df_q.loc[start_plot_date:end_plot_date].copy()
-        df_plot = df_plot[df_plot[DISCHARGE_COL] > 0]
+        flow_line = _flow_line(df_plot[DISCHARGE_COL])
 
-        if not df_plot.empty:
+        if flow_line.notna().any():
             color1 = 'tab:blue'
             ax.set_xlabel('Date')
             ax.set_ylabel(f"{PLOT_LABELS[DISCHARGE_COL]} (Log Scale)", color=color1)
-            ax.plot(df_plot.index, df_plot[DISCHARGE_COL], color=color1, linewidth=1.5, label='Discharge')
+            ax.plot(flow_line.index, flow_line, color=color1, linewidth=1.5, label='Discharge')
+            _mark_dry_days(ax, df_plot[DISCHARGE_COL])
+            if (df_plot[DISCHARGE_COL] == 0).any():
+                ax.legend(loc='upper right', fontsize=8)
             ax.tick_params(axis='y', labelcolor=color1)
             ax.grid(True, linestyle='--', alpha=0.6)
-            ax.set_yscale('log')
+            _log_flow_axis(ax)
             ax.set_title(f"Recent Discharge - {PLOT_YEARS} Years (Log Scale)")
 
             # Yearly min/max annotations
-            q_series = df_plot[DISCHARGE_COL]
+            q_series = df_plot[DISCHARGE_COL].dropna()
+            q_flowing = q_series[q_series > 0]
             for year in q_series.index.year.unique():
-                q_year = q_series[q_series.index.year == year]
-                if not q_year.empty:
+                q_year = q_flowing[q_flowing.index.year == year]
+                if len(q_year) >= MIN_DAYS_PER_YEAR:  # the high and low of part of a year mean little
                     try:
                         idx_max, val_max = q_year.idxmax(), q_year.max()
                         idx_min, val_min = q_year.idxmin(), q_year.min()
 
-                        ax.annotate(f'{year} Max: {val_max:.0f}',
+                        ax.annotate(f'{year} Max: {_number(val_max)}',
                                     xy=(idx_max, val_max), xytext=(0, 10), textcoords='offset points',
                                     arrowprops=dict(arrowstyle="->", connectionstyle="arc3,rad=.2"),
                                     ha='center', va='bottom', fontsize=7, color=color1,
                                     bbox=dict(boxstyle='round,pad=0.1', fc='white', alpha=0.6, ec='none'))
 
-                        ax.annotate(f'{year} Min: {val_min:.0f}',
+                        ax.annotate(f'{year} Min: {_number(val_min)}',
                                     xy=(idx_min, val_min), xytext=(0, 15), textcoords='offset points',
                                     arrowprops=dict(arrowstyle="->", connectionstyle="arc3,rad=-.2"),
                                     ha='center', va='bottom', fontsize=7, color=color1,
@@ -452,9 +493,9 @@ def plot_timeseries(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = None
                         pass
 
             # Last point
-            if not q_series.empty:
+            if not q_flowing.empty and q_flowing.index[-1] == q_series.index[-1]:
                 idx_last, val_last = q_series.index[-1], q_series.iloc[-1]
-                ax.annotate(f'Last: {val_last:.0f}\n{idx_last.strftime("%Y-%m-%d")}',
+                ax.annotate(f'Last: {_number(val_last)}\n{idx_last.strftime("%Y-%m-%d")}',
                             xy=(idx_last, val_last), xytext=(-10, 20), textcoords='offset points',
                             arrowprops=dict(arrowstyle="->", connectionstyle="arc3,rad=.2"),
                             ha='right', va='bottom', fontsize=8, color=color1,
@@ -500,6 +541,7 @@ def plot_flow_duration(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = N
             ax.semilogy(fdc['exceedance_pct'], fdc['discharge'], linewidth=2, color='tab:blue')
             ax.set_xlabel('Exceedance Probability (%)')
             ax.set_ylabel(f'{PLOT_LABELS[DISCHARGE_COL]} (Log Scale)')
+            _log_flow_axis(ax)
             ax.set_title('Flow Duration Curve')
             ax.grid(True, alpha=0.3, which='both')
             ax.set_xlim(0, 100)
@@ -541,24 +583,11 @@ def plot_correlation_matrix(ax, df_merged: pd.DataFrame = None, analysis_results
 
     try:
         corr_matrix = analysis_results['corr_matrix']
-        p_values = analysis_results.get('p_values', {})
-
-        # Create annotations with significance stars
-        annot = corr_matrix.copy().astype(str)
-        for i, row_name in enumerate(corr_matrix.index):
-            for j, col_name in enumerate(corr_matrix.columns):
-                if i != j:
-                    pair_key = tuple(sorted((row_name, col_name)))
-                    p_val = p_values.get(pair_key, np.nan)
-                    stars = _get_significance_stars(p_val)
-                    val = corr_matrix.loc[row_name, col_name]
-                    annot.loc[row_name, col_name] = f"{val:.2f}{stars}"
-                else:
-                    annot.loc[row_name, col_name] = "1.00"
-
-        sns.heatmap(corr_matrix, annot=annot, fmt='', cmap='cividis', center=0,
+        # No significance stars: one day's flow is close to the day before, so
+        # thousands of daily values make even r = 0.05 look significant.
+        sns.heatmap(corr_matrix, annot=True, fmt='.2f', cmap='RdBu', center=0,
                     vmin=-1, vmax=1, ax=ax, cbar_kws={'label': 'Correlation'})
-        ax.set_title('Correlation Matrix (* p<0.05, ** p<0.01, *** p<0.001)')
+        ax.set_title('Correlation of Daily Values')
 
     except Exception as e:
         logger.error(f"Correlation matrix plot error: {e}")
@@ -595,7 +624,7 @@ def plot_monthly_boxplot(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] =
 
         # Create boxplot
         month_order = range(1, 13)
-        month_labels = [calendar.month_abbr[i] for i in month_order]
+        month_labels = _month_labels(df_q['Discharge_cfs'])
 
         sns.boxplot(
             x='Month',
@@ -604,19 +633,18 @@ def plot_monthly_boxplot(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] =
             ax=ax,
             order=month_order,
             showfliers=False,
-            palette='viridis'
+            color='#4c8fbd'
         )
 
         # Formatting
         data_range = f"{df_q.index.min().year} - {df_q.index.max().year}"
         ax.set_title(f'Monthly Discharge Distribution\nData: {data_range}')
-        ax.set_xlabel('Month')
-        ax.set_ylabel('Discharge (cfs) [Log Scale]')
-        ax.set_xticklabels(month_labels)
-        ax.set_yscale('log')
+        ax.set_xlabel(_month_axis_label(df_q['Discharge_cfs']))
+        ax.set_ylabel('Discharge on days with flow (cfs) [Log Scale]'
+                      if (df_q['Discharge_cfs'] == 0).any() else 'Discharge (cfs) [Log Scale]')
+        ax.set_xticks(range(12), month_labels)
+        _log_flow_axis(ax)
         ax.grid(True, axis='y', which='both', linestyle='--', alpha=0.6)
-        ax.yaxis.set_major_formatter(mticker.ScalarFormatter())
-        ax.yaxis.get_major_formatter().set_scientific(False)
 
     except Exception as e:
         logger.error(f"Monthly boxplot error: {e}")
@@ -667,9 +695,11 @@ def plot_discharge_heatmap(ax, df_q: pd.DataFrame = None, config: Dict[str, Any]
 
         # Formatting
         data_range = f"{df_q.index.min().year} - {df_q.index.max().year}"
-        ax.set_yscale('log')
+        _log_flow_axis(ax)
         ax.set_title(f'Discharge Density Heatmap\nData: {data_range}')
-        ax.set_xlabel('Day of Year')
+        ax.set_xticks([pd.Timestamp(2001, m, 15).dayofyear for m in range(1, 13)],
+                      _month_labels(df_q['Discharge_cfs']))
+        ax.set_xlabel(_month_axis_label(df_q['Discharge_cfs']))
         ax.set_ylabel('Discharge (cfs) [Log Scale]')
         ax.set_xlim(1, 366)
 
@@ -677,8 +707,6 @@ def plot_discharge_heatmap(ax, df_q: pd.DataFrame = None, config: Dict[str, Any]
         cbar = plt.colorbar(im, ax=ax)
         cbar.set_label('Number of Days')
 
-        ax.yaxis.set_major_formatter(mticker.ScalarFormatter())
-        ax.yaxis.get_major_formatter().set_scientific(False)
 
     except Exception as e:
         logger.error(f"Discharge heatmap error: {e}")
@@ -715,14 +743,8 @@ def plot_temporal_heatmap(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] 
         fig = ax.get_figure()
         ax.set_visible(False)  # Hide the original axis
 
-        # Get position of original axis
-        pos = ax.get_position()
-
-        # Create 2x2 subplots within the original axis space
-        # This is a bit hacky but allows it to work within the composer
-        gs = fig.add_gridspec(2, 2, left=pos.x0, right=pos.x1,
-                             bottom=pos.y0, top=pos.y1,
-                             hspace=0.3, wspace=0.3)
+        # Split the original axis cell in four, so it keeps its place in a grid
+        gs = ax.get_subplotspec().subgridspec(2, 2, hspace=0.4, wspace=0.35)
         axes = [fig.add_subplot(gs[i, j]) for i in range(2) for j in range(2)]
 
         # Define time windows
@@ -781,7 +803,7 @@ def plot_temporal_heatmap(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] 
 
             # Formatting
             ax_sub.set_title(f"{label} {date_range_str}", fontsize=10, fontweight='bold')
-            ax_sub.set_yscale('log')
+            _log_flow_axis(ax_sub)
             ax_sub.set_xlim(1, 366)
             ax_sub.set_ylim(global_min_q, global_max_q * 1.5)
 
@@ -791,8 +813,6 @@ def plot_temporal_heatmap(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] 
                 ax_sub.set_ylabel("Discharge (cfs) [Log]", fontsize=9)
 
             ax_sub.grid(True, which='both', linestyle='--', alpha=0.3)
-            ax_sub.yaxis.set_major_formatter(mticker.ScalarFormatter())
-            ax_sub.yaxis.get_major_formatter().set_scientific(False)
             ax_sub.tick_params(labelsize=8)
 
             # Add colorbar
@@ -855,43 +875,33 @@ def plot_precip_discharge_overlay(ax, df_merged: pd.DataFrame = None, df_q: pd.D
             _plot_placeholder(ax, "Precip-Discharge Overlay\nNo data in range")
             return
 
-        # Plot discharge on left axis (log scale)
-        line1 = ax.plot(df_plot.index, df_plot['Discharge_cfs'],
-                       color='steelblue', linewidth=1.5, label='Discharge', alpha=0.8)
-        ax.set_yscale('log')
+        flow_line = _flow_line(df_plot['Discharge_cfs'])
+        ax.plot(flow_line.index, flow_line, color='steelblue', linewidth=1.2, label='Discharge')
+        _log_flow_axis(ax)
         ax.set_ylabel('Discharge (cfs) [Log Scale]', color='steelblue', fontweight='bold')
         ax.tick_params(axis='y', labelcolor='steelblue')
-        ax.yaxis.set_major_formatter(mticker.ScalarFormatter())
-        ax.yaxis.get_major_formatter().set_scientific(False)
+        _mark_dry_days(ax, df_plot['Discharge_cfs'])
 
         if has_precip:
-            # Calculate cumulative precipitation (reset at start of plot period)
-            df_plot['Cumulative_Precip_mm'] = df_plot['Precip_mm'].cumsum()
-
-            # Create twin axis for precipitation
+            # Daily bars are too thin to see over many years, so total by month then
+            by_month = (df_plot.index.max() - df_plot.index.min()).days > 3 * 366
+            precip = df_plot['Precip_mm'].dropna()
+            if by_month:
+                precip = precip.resample('MS').sum()
             ax2 = ax.twinx()
-
-            # Plot daily precipitation as bars on right axis
-            bar1 = ax2.bar(df_plot.index, df_plot['Precip_mm'],
-                          color='lightblue', alpha=0.4, width=1, label='Daily Precip')
-
-            # Plot cumulative precipitation as line on right axis
-            line2 = ax2.plot(df_plot.index, df_plot['Cumulative_Precip_mm'],
-                            color='darkorange', linewidth=2, label='Cumulative Precip', alpha=0.8)
-
-            ax2.set_ylabel('Precipitation (mm)', color='darkblue', fontweight='bold')
-            ax2.tick_params(axis='y', labelcolor='darkblue')
-            ax2.set_ylim(bottom=0)
-
-            # Combined legend
-            lines = line1 + line2
-            bars = [bar1]
-            labels = [l.get_label() for l in lines] + ['Daily Precip']
-            ax.legend(lines + bars, labels, loc='upper left', framealpha=0.9)
-
-            title_suffix = "Discharge vs Precipitation"
+            ax2.bar(precip.index, precip, width=25 if by_month else 1, align='edge',
+                    color='#5fb3a1', alpha=0.8,
+                    label='Monthly precipitation' if by_month else 'Daily precipitation')
+            # Hung from the top, with the lower half left to the flow line
+            ax2.set_ylim(max(precip.max(), 1) * 2.2, 0)
+            ax2.set_ylabel(f"Precipitation (mm per {'month' if by_month else 'day'})", fontweight='bold')
+            low, high = flow_line.min(), flow_line.max()
+            ax.set_ylim(low / 1.5, high * (high / low) ** 0.6 * 1.5)
+            handles, labels = ax.get_legend_handles_labels()
+            more, more_labels = ax2.get_legend_handles_labels()
+            ax.legend(handles + more, labels + more_labels, loc='lower right', fontsize=8)
+            title_suffix = "Discharge and Precipitation"
         else:
-            # Discharge-only legend and title
             ax.legend(loc='upper left', framealpha=0.9)
             title_suffix = "Discharge Only (No Climate Data)"
 
@@ -948,10 +958,9 @@ def plot_seasonal_scatter(ax, df_merged: pd.DataFrame = None, config: Dict[str, 
         ax.scatter(df.loc[summer_mask, TEMP_COL], df.loc[summer_mask, DISCHARGE_COL],
                   alpha=0.4, s=15, color='#2ca02c', label='Summer (May-Sep)')
 
-        ax.set_yscale('log')
+        _log_flow_axis(ax)
         ax.set_xlabel(PLOT_LABELS.get(TEMP_COL, TEMP_COL))
         ax.set_ylabel(f'{PLOT_LABELS.get(DISCHARGE_COL, DISCHARGE_COL)} [Log]')
-        ax.yaxis.set_major_formatter(mticker.ScalarFormatter())
 
         date_range = f"{df.index.min().strftime('%Y')} - {df.index.max().strftime('%Y')}"
         ax.set_title(f'Seasonal Discharge vs Temperature\n{date_range}', fontweight='bold')
@@ -986,28 +995,22 @@ def plot_low_flow_trend(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = 
             _plot_placeholder(ax, "7-Day Low Flow\nNeed 1+ year data")
             return
 
-        df['Q_7day'] = df[DISCHARGE_COL].rolling(window=7, min_periods=7).min()
-        annual_lows = df['Q_7day'].resample('YE').min().dropna()
+        annual_lows = annual_n_day_low_flow(df[DISCHARGE_COL], days=7)
+        # A year without its summer has no low flow to compare
+        days_per_year = df[DISCHARGE_COL].groupby(df.index.year).size()
+        annual_lows = annual_lows[days_per_year.reindex(annual_lows.index) >= MIN_DAYS_PER_YEAR]
 
         if len(annual_lows) < 3:
             _plot_placeholder(ax, "7-Day Low Flow\nNeed 3+ years")
             return
 
-        x_years = annual_lows.index.year.values
+        x_years = annual_lows.index.values
         y_vals = annual_lows.values
-        z = np.polyfit(x_years, y_vals, 1)
-        trend_x = np.linspace(x_years.min(), x_years.max(), 100)
-        trend_y = np.poly1d(z)(trend_x)
-        slope = z[0]
-        epsilon = cfg.get('epsilon', 1e-10)
-        y_mean = y_vals.mean()
-        trend_pct = (slope * len(x_years)) / max(abs(y_mean), epsilon) * 100 if y_mean != 0 else 0
-
         ax.bar(x_years, y_vals, color='#d62728', alpha=0.7, width=0.7, label='Annual 7-Day Low')
-        ax.plot(trend_x, trend_y, 'k--', lw=2, label=f'Trend ({trend_pct:+.1f}%)')
+        trend = _plot_year_trend(ax, x_years, y_vals, 'cfs')
         ax.set_xlabel('Year')
         ax.set_ylabel('7-Day Low Flow (cfs)')
-        ax.set_title(f'Annual 7-Day Low Flow\n{x_years.min()}-{x_years.max()}', fontweight='bold')
+        ax.set_title(f'Annual 7-Day Low Flow\n{x_years.min()}-{x_years.max()}: {trend}', fontweight='bold')
         ax.legend(loc='upper right', fontsize=8)
         ax.grid(True, alpha=0.3, axis='y')
 
@@ -1035,26 +1038,22 @@ def plot_annual_trend(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = No
 
     try:
         df = df_q[[DISCHARGE_COL]].dropna().copy()
-        annual_means = df[DISCHARGE_COL].resample('YE').mean().dropna()
+        # A year with months missing is not comparable with a whole one
+        yearly = df[DISCHARGE_COL].resample('YE')
+        annual_means = yearly.mean()[yearly.count() >= 350]
 
         if len(annual_means) < 5:
-            _plot_placeholder(ax, "Annual Trend\nNeed 5+ years")
+            _plot_placeholder(ax, "Annual Trend\nNeed 5+ complete years")
             return
 
         x_years = annual_means.index.year.values
         y_vals = annual_means.values
-        z = np.polyfit(x_years, y_vals, 1)
-        trend_y = np.poly1d(z)(x_years)
-        r = np.corrcoef(x_years, y_vals)[0, 1]
-        r_squared = r ** 2
-        direction = "increasing" if z[0] > 0 else "decreasing"
-
         ax.plot(x_years, y_vals, 'o-', color='steelblue', markersize=5, linewidth=1, label='Annual Mean')
-        ax.plot(x_years, trend_y, 'r--', lw=2, label=f'Trend (R^2={r_squared:.3f})')
-        ax.fill_between(x_years, y_vals, alpha=0.2, color='steelblue')
+        trend = _plot_year_trend(ax, x_years, y_vals, 'cfs')
+        ax.set_ylim(bottom=0)
         ax.set_xlabel('Year')
         ax.set_ylabel('Mean Annual Discharge (cfs)')
-        ax.set_title(f'Annual Discharge Trend ({direction})\n{x_years.min()}-{x_years.max()}', fontweight='bold')
+        ax.set_title(f'Annual Mean Discharge\n{x_years.min()}-{x_years.max()}, complete years: {trend}', fontweight='bold')
         ax.legend(loc='best', fontsize=8)
         ax.grid(True, alpha=0.3)
 
@@ -1095,44 +1094,34 @@ def plot_baseflow_separation(ax, df_q: pd.DataFrame = None, config: Dict[str, An
         # Use full data range (user selected dates)
         df_plot = df_q.copy()
 
-        Q = df_plot[DISCHARGE_COL].dropna().values
+        separation = lyne_hollick_filter(df_plot[DISCHARGE_COL], alpha=alpha)
+        Q = separation.components['total_flow'].to_numpy()
         if len(Q) < 10:
             _plot_placeholder(ax, "Baseflow Separation\nInsufficient data")
             return
 
-        # Lyne-Hollick filter (forward pass)
-        Q_f = np.zeros_like(Q)  # quickflow
-        for t in range(1, len(Q)):
-            Q_f[t] = alpha * Q_f[t-1] + (1 + alpha) / 2 * (Q[t] - Q[t-1])
-            Q_f[t] = max(0, Q_f[t])  # quickflow can't be negative
-
-        # Baseflow = total - quickflow, but can't exceed total or be negative
-        baseflow = np.clip(Q - Q_f, 0, Q)
-
-        # Calculate baseflow index
-        bfi = np.sum(baseflow) / np.sum(Q) if np.sum(Q) > 0 else 0
-
-        # Create date index for plot
-        dates = df_plot[DISCHARGE_COL].dropna().index
+        baseflow = separation.components['baseflow'].to_numpy()
+        bfi = separation.bfi
+        dates = separation.components.index
 
         # Clip floor for log scale (replace zeros with small positive value)
         Q_plot = np.where(Q > 0, Q, np.nan)
         baseflow_plot = np.where(baseflow > 0, baseflow, np.nan)
 
-        # Plot total flow and baseflow
-        ax.fill_between(dates, 0.01, Q_plot, color='steelblue', alpha=0.4, label='Total Flow')
-        ax.fill_between(dates, 0.01, baseflow_plot, color='darkorange', alpha=0.7, label='Baseflow')
-        ax.plot(dates, Q_plot, color='steelblue', linewidth=0.8, alpha=0.8)
+        # Fill down to just under the lowest usual flow, so the shape stays visible
+        floor = np.nanquantile(Q_plot, 0.005) / 2
+        ax.fill_between(dates, floor, baseflow_plot, where=baseflow_plot > floor,
+                        color='darkorange', alpha=0.7, label='Baseflow')
+        ax.plot(dates, Q_plot, color='steelblue', linewidth=0.8, label='Total Flow')
 
         # Formatting
-        ax.set_yscale('log')
+        _log_flow_axis(ax)
+        ax.set_ylim(floor, np.nanmax(Q_plot) * 1.5)
         ax.set_xlabel('Date')
         ax.set_ylabel('Discharge (cfs) [Log Scale]')
         ax.set_title(f'Baseflow Separation (Lyne-Hollick, alpha={alpha})\nBaseflow Index = {bfi:.2f}', fontweight='bold')
         ax.legend(loc='upper right', fontsize=8)
         ax.grid(True, alpha=0.3, which='both')
-        ax.yaxis.set_major_formatter(mticker.ScalarFormatter())
-        ax.yaxis.get_major_formatter().set_scientific(False)
 
         # Rotate x labels
         plt.setp(ax.xaxis.get_majorticklabels(), rotation=45, ha='right')
@@ -1317,15 +1306,15 @@ def plot_double_mass_curve(ax, df_merged: pd.DataFrame = None, config: Dict[str,
         cbar.set_ticklabels(tick_labels)
 
         # Fit overall linear trend
-        slope, intercept, r_value, _, _ = stats.linregress(cum_precip, cum_discharge)
+        slope, intercept, *_ = stats.linregress(cum_precip, cum_discharge)
         x_fit = np.array([cum_precip.min(), cum_precip.max()])
         y_fit = slope * x_fit + intercept
-        ax.plot(x_fit, y_fit, 'r--', linewidth=2, label=f'Linear fit (R²={r_value**2:.3f})')
+        ax.plot(x_fit, y_fit, 'r--', linewidth=2, label='Constant rain-to-flow ratio')
 
         # Formatting
         ax.set_xlabel('Cumulative Precipitation (mm)')
         ax.set_ylabel('Cumulative Discharge (cfs-days)')
-        ax.set_title(f'Double Mass Curve\n{years.min()}-{years.max()}', fontweight='bold')
+        ax.set_title('Double Mass Curve\nA lasting bend means the rain-to-flow relation changed', fontweight='bold')
         ax.legend(loc='upper left', fontsize=8)
         ax.grid(True, alpha=0.3)
 
@@ -1338,9 +1327,34 @@ def plot_double_mass_curve(ax, df_merged: pd.DataFrame = None, config: Dict[str,
 # PLOT 17: RATING CURVE (Stage-Discharge)
 # ============================================================================
 
-def plot_rating_curve(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = None, **kwargs):
+def _plot_rating_check(ax, measurements: pd.DataFrame, rating) -> None:
+    """Hand-measured flows of the past 20 years on the rating in use."""
+    from ..analysis.ratings import RECENT, usable
+
+    recent = usable(measurements)
+    recent = recent[recent.index >= recent.index.max() - pd.DateOffset(years=20)]
+    latest, older = recent.tail(RECENT), recent.iloc[:-RECENT]
+    ax.scatter(older[columns.DISCHARGE], older[columns.STAGE], s=16, c="#b0b8bf", label="Earlier measurements")
+    ax.scatter(latest[columns.DISCHARGE], latest[columns.STAGE], s=40, c="steelblue", edgecolors="black",
+               linewidths=0.5, zorder=3, label=f"Latest {len(latest)} measurements")
+    low, high = recent[columns.STAGE].min(), recent[columns.STAGE].max()
+    table = rating.table[(rating.table["flow_cfs"] > 0) & (rating.table["stage_ft"] <= high + 0.15 * (high - low))]
+    ax.plot(table["flow_cfs"], table["stage_ft"], c="#d62728", linewidth=2, label=f"USGS rating {rating.number}")
+    ax.set_xscale("log")
+    ax.set_xlim(recent[columns.DISCHARGE].min() / 1.4, recent[columns.DISCHARGE].max() * 1.6)
+    ax.set_xlabel("Discharge (cfs)")
+    ax.set_ylabel("Stage (ft)")
+    ax.set_title(f"Field measurements and the rating in use since {rating.since:%b %Y}", fontweight="bold")
+    ax.legend(loc="upper left", fontsize=8)
+    ax.grid(True, alpha=0.3, which="both")
+
+
+def plot_rating_curve(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = None,
+                      measurements: pd.DataFrame = None, rating=None, **kwargs):
     """
     Plot stage-discharge rating curve with best power-law / offset-power fit.
+
+    Given field ``measurements`` and the ``rating`` in use, draws those instead of daily values.
 
     Points are colored by meteorological season (DJF/MAM/JJA/SON). The fit
     prefers Q = A*(H-H0)^B when a simple Q = A*H^B is a poor model (common when
@@ -1354,7 +1368,11 @@ def plot_rating_curve(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = No
 
     cfg = {**DEFAULT_CONFIG, **(config or {})}
     DISCHARGE_COL = cfg['discharge_col']
-    STAGE_COL = cfg.get('stage_col', 'Gage_Height_ft')
+    STAGE_COL = cfg['stage_col']
+
+    if measurements is not None and rating is not None:
+        _plot_rating_check(ax, measurements, rating)
+        return
 
     if df_q is None or df_q.empty:
         _plot_placeholder(ax, "Rating Curve\nData N/A")
@@ -1430,9 +1448,7 @@ def plot_rating_curve(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = No
         ax.set_ylabel("Discharge (cfs)")
         q_pos = df[DISCHARGE_COL][df[DISCHARGE_COL] > 0]
         if len(q_pos) and (q_pos.max() / max(q_pos.min(), 1e-9)) >= 40:
-            ax.set_yscale("log")
-            ax.yaxis.set_major_formatter(mticker.ScalarFormatter())
-            ax.yaxis.get_major_formatter().set_scientific(False)
+            _log_flow_axis(ax)
         else:
             ax.set_yscale("linear")
             y0 = 0.0
@@ -1440,7 +1456,10 @@ def plot_rating_curve(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = No
             ax.set_ylim(y0, y1)
 
         ax.set_xscale("linear")
-        ax.set_title("Stage–discharge rating curve (seasonal points)", fontweight="bold")
+        ax.set_title(
+            "Stage–discharge rating curve"
+            + ("" if fit["R2"] >= 0.9 else "\nThe rating has shifted over time, so one curve does not fit"),
+            fontweight="bold")
         ax.legend(loc="upper left", fontsize=7, framealpha=0.92)
         ax.grid(True, alpha=0.3, which="both")
         # Caption-like note
@@ -1469,11 +1488,12 @@ def plot_rating_curve(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = No
 # PLOT 18: FLOOD FREQUENCY ANALYSIS
 # ============================================================================
 
-def plot_flood_frequency(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = None, **kwargs):
+def plot_flood_frequency(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = None, peaks: pd.DataFrame = None, **kwargs):
     """
     Plot flood frequency analysis using Log-Pearson Type III distribution.
 
-    Fits annual maximum flows to Log-Pearson Type III distribution and
+    Fits the published annual peaks in ``peaks`` when given, else the highest
+    daily mean of each water year, to a Log-Pearson Type III distribution and
     plots with Weibull plotting positions. Shows return period estimates.
 
     Args:
@@ -1494,61 +1514,55 @@ def plot_flood_frequency(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] =
 
     try:
         # Get annual maximum flows
-        annual_max = df_q[DISCHARGE_COL].resample('YE').max().dropna()
+        if peaks is not None:
+            annual_max = peaks[columns.PEAK_DISCHARGE]
+            source = f"{peaks['group'].iloc[0].lower()}, {peaks['water_year'].min():.0f}-{peaks['water_year'].max():.0f}"
+        else:
+            annual_max = df_q[DISCHARGE_COL].resample('YE-SEP').max().dropna()
+            source = "highest daily mean of each water year"
 
         if len(annual_max) < 10:
             _plot_placeholder(ax, "Flood Frequency\nNeed 10+ years of data")
             return
 
         n = len(annual_max)
-        Q_sorted = np.sort(annual_max.values)[::-1]  # Descending order
-
-        # Weibull plotting positions: P = m / (n + 1)
-        m = np.arange(1, n + 1)
-        prob = m / (n + 1)
-        return_period = 1 / prob
-
-        # Log-Pearson Type III fit
-        log_Q = np.log10(Q_sorted)
-        mean_log = np.mean(log_Q)
-        std_log = np.std(log_Q, ddof=1)
-        skew = stats.skew(log_Q, bias=False)
+        observed = get_plotting_positions(annual_max.to_numpy())
+        fit = fit_flood_frequency(annual_max.to_numpy(), distributions=['lp3']).get('lp3')
+        if fit is None:
+            _plot_placeholder(ax, "Flood Frequency\nCould not fit Log-Pearson III")
+            return
+        skew = fit.params[0]
 
         # Generate fitted curve
         prob_fit = np.linspace(0.01, 0.99, 100)
         T_fit = 1 / prob_fit
-
-        # Use Pearson Type III quantile function
-        K_fit = stats.pearson3.ppf(1 - prob_fit, skew)
-        log_Q_fit = mean_log + K_fit * std_log
-        Q_fit = 10 ** log_Q_fit
+        Q_fit = flood_quantile(fit, prob_fit)
 
         # Plot observed data
-        ax.scatter(return_period, Q_sorted, c='steelblue', s=50, zorder=5,
+        ax.scatter(observed['return_period'], observed['flow_cfs'], c='steelblue', s=50, zorder=5,
                   edgecolors='black', linewidths=0.5, label='Annual Maximum')
 
         # Plot fitted curve
         ax.plot(T_fit, Q_fit, 'r-', linewidth=2, label='Log-Pearson III fit')
 
         # Add key return period annotations
+        estimates = []
         for T in [2, 10, 25, 50, 100]:
-            if T <= T_fit.max():
-                prob_T = 1 / T
-                K_T = stats.pearson3.ppf(1 - prob_T, skew)
-                Q_T = 10 ** (mean_log + K_T * std_log)
+            if T <= T_fit.max() + 1e-6:
+                Q_T = flood_quantile(fit, 1 / T)
                 ax.axvline(T, color='gray', linestyle=':', alpha=0.5)
-                ax.text(T, Q_T * 1.1, f'Q{T}={Q_T:.0f}', fontsize=7, ha='center')
+                estimates.append(f'Q{T} = {Q_T:,.0f} cfs')
+        ax.text(0.03, 0.97, '\n'.join(estimates), transform=ax.transAxes, fontsize=9,
+                ha='left', va='top', bbox=dict(boxstyle='round,pad=0.3', fc='white', alpha=0.8))
 
         # Formatting
         ax.set_xscale('log')
-        ax.set_yscale('log')
+        _log_flow_axis(ax)
         ax.set_xlabel('Return Period (years)')
         ax.set_ylabel('Discharge (cfs)')
-        ax.set_title(f'Flood Frequency Analysis (Log-Pearson Type III)\nn={n} years, skew={skew:.2f}', fontweight='bold')
+        ax.set_title(f'Flood Frequency Analysis (Log-Pearson Type III)\n{n} peaks ({source}), skew {skew:.2f}', fontweight='bold')
         ax.legend(loc='lower right', fontsize=8)
         ax.grid(True, alpha=0.3, which='both')
-        ax.yaxis.set_major_formatter(mticker.ScalarFormatter())
-        ax.yaxis.get_major_formatter().set_scientific(False)
 
     except Exception as e:
         logger.error(f"Flood frequency error: {e}")
@@ -1561,10 +1575,10 @@ def plot_flood_frequency(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] =
 
 def plot_7q10_analysis(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = None, **kwargs):
     """
-    Plot 7Q10 low flow frequency analysis using log-normal distribution.
+    Plot 7Q10 low flow frequency analysis using low_flow_frequency().
 
-    Calculates annual 7-day minimum flows and fits a log-normal distribution
-    to estimate the 7Q10 (7-day, 10-year low flow) and other low flow statistics.
+    Takes the lowest 7-day average flow of each October-September year and fits
+    a Log-Pearson Type III distribution to estimate the 7Q10 (7-day, 10-year low flow) and other low flow statistics.
 
     Args:
         ax: Matplotlib axis to plot on
@@ -1583,56 +1597,27 @@ def plot_7q10_analysis(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = N
         return
 
     try:
-        # Calculate 7-day rolling minimum (7Q10 definition: 7-day minimum, not mean)
-        df = df_q[[DISCHARGE_COL]].dropna().copy()
-        df['Q7'] = df[DISCHARGE_COL].rolling(window=7, min_periods=7).min()
-
-        # Get annual minimum of 7-day minimum
-        annual_7day_min = df['Q7'].resample('YE').min().dropna()
-
-        if len(annual_7day_min) < 10:
-            _plot_placeholder(ax, "7Q10 Analysis\nNeed 10+ years of data")
+        T_fit = 1 / np.linspace(0.01, 0.5, 100)
+        result = low_flow_frequency(
+            df_q[DISCHARGE_COL], durations=[7], return_periods=[2, 5, 10, *T_fit]
+        )
+        annual_lows = result['annual_mins']['7d_min'] if result else pd.Series(dtype=float)
+        if len(annual_lows) < 10 or len(result['estimates']) != 3 + len(T_fit):
+            _plot_placeholder(ax, "7Q10 Analysis\nNeed 10+ years, with flow in at least 5")
             return
 
-        # Filter out zero/negative values — both scatter and fit must use same data
-        annual_7day_min = annual_7day_min[annual_7day_min > 0]
-        if len(annual_7day_min) < 10:
-            _plot_placeholder(ax, "7Q10 Analysis\nNeed 10+ years of positive low-flow data")
-            return
+        n = len(annual_lows)
+        Q_sorted = np.sort(annual_lows.to_numpy())  # Ascending for low flows
+        return_period = (n + 1) / np.arange(1, n + 1)  # Weibull, non-exceedance
 
-        n = len(annual_7day_min)
-        Q_sorted = np.sort(annual_7day_min.values)  # Ascending for low flows
-
-        # Weibull plotting positions for low flows: P = m / (n + 1)
-        m = np.arange(1, n + 1)
-        prob = m / (n + 1)  # Non-exceedance probability
-        return_period = 1 / prob  # Return period for low flow
-
-        # Log-normal fit (data already filtered to positive values)
-        log_Q = np.log(Q_sorted)
-        if len(log_Q) < 5:
-            _plot_placeholder(ax, "7Q10 Analysis\nInsufficient data for fit")
-            return
-
-        mean_log = np.mean(log_Q)
-        std_log = np.std(log_Q, ddof=1)
-
-        # Generate fitted curve
-        prob_fit = np.linspace(0.01, 0.5, 100)
-        T_fit = 1 / prob_fit
-        Q_fit = np.exp(mean_log + stats.norm.ppf(prob_fit) * std_log)
-
-        # Calculate key statistics
-        Q7_10 = np.exp(mean_log + stats.norm.ppf(0.1) * std_log)  # 10-year return period
-        Q7_2 = np.exp(mean_log + stats.norm.ppf(0.5) * std_log)   # 2-year (median)
-        Q7_5 = np.exp(mean_log + stats.norm.ppf(0.2) * std_log)   # 5-year
+        Q7_2, Q7_5, Q7_10, *Q_fit = result['estimates']['flow_cfs']
 
         # Plot observed data
         ax.scatter(return_period, Q_sorted, c='darkorange', s=50, zorder=5,
                   edgecolors='black', linewidths=0.5, label='Annual 7-day Minimum')
 
         # Plot fitted curve
-        ax.plot(T_fit, Q_fit, 'r-', linewidth=2, label='Log-normal fit')
+        ax.plot(T_fit, Q_fit, 'r-', linewidth=2, label='Log-Pearson III fit')
 
         # Add 7Q10 line
         ax.axhline(Q7_10, color='red', linestyle='--', linewidth=2, alpha=0.7)
@@ -1647,7 +1632,8 @@ def plot_7q10_analysis(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = N
         ax.set_xscale('log')
         ax.set_xlabel('Return Period (years)')
         ax.set_ylabel('7-Day Low Flow (cfs)')
-        ax.set_title(f'7Q10 Low Flow Analysis (Log-Normal)\nn={n} years', fontweight='bold')
+        caution = '. Fits poorly: a few years are unlike the rest' if low_flow_fit_is_poor(result) else ''
+        ax.set_title(f'7Q10 Low Flow Analysis (Log-Pearson Type III)\nn={n} years{caution}', fontweight='bold')
         ax.legend(loc='lower left', fontsize=8)
         ax.grid(True, alpha=0.3, which='both')
         ax.set_ylim(bottom=0)
@@ -1663,86 +1649,57 @@ def plot_7q10_analysis(ax, df_q: pd.DataFrame = None, config: Dict[str, Any] = N
 
 def plot_lag_correlation(ax, df_merged: pd.DataFrame = None, config: Dict[str, Any] = None, **kwargs):
     """
-    Plot lag correlation between precipitation and discharge.
+    Plot how many days after precipitation the river rises.
 
-    Calculates Pearson correlation between precipitation and discharge
-    at lags from 0 to 30 days to identify response time of the watershed.
+    Correlates daily precipitation with the day's proportional change in flow
+    (the change in log flow). Using flow itself mostly measures that both have a
+    season: snowmelt rivers peak in the dry months, which hides the response to
+    rain and can turn every correlation negative.
 
     Args:
         ax: Matplotlib axis to plot on
         df_merged: DataFrame with Discharge_cfs and Precip_mm columns
-        config: Optional configuration dict with 'max_lag_days' (default 30)
+        config: Optional configuration dict with 'max_lag_days' (default 10)
     """
     cfg = {**DEFAULT_CONFIG, **(config or {})}
     DISCHARGE_COL = cfg['discharge_col']
     PRECIP_COL = cfg['precip_col']
-    max_lag = cfg.get('max_lag_days', 30)
+    max_lag = cfg.get('max_lag_days', 10)
 
     if df_merged is None or df_merged.empty:
         _plot_placeholder(ax, "Lag Correlation\nData N/A")
         return
 
-    required_cols = [DISCHARGE_COL, PRECIP_COL]
-    if not all(col in df_merged.columns for col in required_cols):
+    if not all(col in df_merged.columns for col in [DISCHARGE_COL, PRECIP_COL]):
         _plot_placeholder(ax, "Lag Correlation\nMissing columns")
         return
 
     try:
-        df = df_merged[[DISCHARGE_COL, PRECIP_COL]].dropna()
-
-        if len(df) < max_lag + 10:
-            _plot_placeholder(ax, "Lag Correlation\nInsufficient data")
+        daily = df_merged[[DISCHARGE_COL, PRECIP_COL]].resample('D').mean()
+        rise = np.log(daily[DISCHARGE_COL].where(daily[DISCHARGE_COL] > 0)).diff()
+        precip = daily[PRECIP_COL]
+        if (rise.notna() & precip.notna()).sum() < 365:
+            _plot_placeholder(ax, "Lag Correlation\nNeed 1+ year of flow and precipitation")
             return
 
-        Q = df[DISCHARGE_COL].values
-        P = df[PRECIP_COL].values
+        lags = np.arange(max_lag + 1)
+        correlations = np.array([precip.shift(lag).corr(rise) for lag in lags])
+        peak = int(np.nanargmax(correlations))
+        if correlations[peak] < 0.1:
+            finding = 'no clear response of flow to precipitation'
+        else:
+            when = {0: 'the same day', 1: 'the next day'}.get(peak, f'{peak} days later')
+            finding = f'the river rises most {when} (r = {correlations[peak]:.2f})'
 
-        # Calculate correlations at each lag
-        lags = np.arange(0, max_lag + 1)
-        correlations = []
-        p_values = []
-
-        for lag in lags:
-            if lag == 0:
-                r, p = stats.pearsonr(P, Q)
-            else:
-                r, p = stats.pearsonr(P[:-lag], Q[lag:])
-            correlations.append(r)
-            p_values.append(p)
-
-        correlations = np.array(correlations)
-        p_values = np.array(p_values)
-
-        # Find peak correlation
-        peak_lag = lags[np.argmax(correlations)]
-        peak_corr = correlations[np.argmax(correlations)]
-
-        # Plot correlation bars
-        colors = ['steelblue' if p < 0.05 else 'lightgray' for p in p_values]
-        bars = ax.bar(lags, correlations, color=colors, alpha=0.7, edgecolor='black', linewidth=0.5)
-
-        # Highlight peak
-        ax.bar(peak_lag, peak_corr, color='darkorange', alpha=0.9, edgecolor='black', linewidth=1.5)
-
-        # Add significance threshold lines
-        n = len(Q) - max_lag
-        sig_threshold = 1.96 / np.sqrt(n)  # Approximate 95% CI
-        ax.axhline(sig_threshold, color='red', linestyle='--', linewidth=1, alpha=0.7, label=f'95% CI (+/-{sig_threshold:.3f})')
-        ax.axhline(-sig_threshold, color='red', linestyle='--', linewidth=1, alpha=0.7)
-        ax.axhline(0, color='black', linestyle='-', linewidth=0.5)
-
-        # Formatting
-        ax.set_xlabel('Lag (days)')
-        ax.set_ylabel('Pearson Correlation')
-        ax.set_title(f'Precipitation-Discharge Lag Correlation\nPeak: r={peak_corr:.3f} at lag={peak_lag} days', fontweight='bold')
-        ax.legend(loc='upper right', fontsize=8)
+        colors = ['darkorange' if lag == peak and correlations[peak] >= 0.1 else 'steelblue'
+                  for lag in lags]
+        ax.bar(lags, correlations, color=colors, alpha=0.85)
+        ax.axhline(0, color='black', linestyle='-', linewidth=0.8)
+        ax.set_xticks(lags)
+        ax.set_xlabel('Days after precipitation')
+        ax.set_ylabel('Correlation with the daily rise in flow')
+        ax.set_title(f'Response to Precipitation\n{finding[0].upper()}{finding[1:]}', fontweight='bold')
         ax.grid(True, alpha=0.3, axis='y')
-        ax.set_xlim(-0.5, max_lag + 0.5)
-
-        # Add color legend
-        ax.text(0.02, 0.02, 'Blue: p < 0.05\nGray: p >= 0.05\nOrange: Peak',
-               transform=ax.transAxes, fontsize=7, va='bottom',
-               bbox=dict(boxstyle='round,pad=0.2', fc='white', alpha=0.8))
 
     except Exception as e:
         logger.error(f"Lag correlation error: {e}")
@@ -1789,52 +1746,44 @@ def plot_anomaly_detection(ax, df_q: pd.DataFrame = None, config: Dict[str, Any]
             _plot_placeholder(ax, "Anomaly Detection\nInsufficient data")
             return
 
-        # Filter zeros before log scale
-        df = df[df[DISCHARGE_COL] > 0]
-        if len(df) < window + 10:
-            _plot_placeholder(ax, "Anomaly Detection\nInsufficient positive data")
+        # Work in log flow: a flood is a multiple of normal flow, and a band of
+        # mean - 2 sigma in cfs falls below zero after every storm.
+        Q = _flow_line(df[DISCHARGE_COL])
+        if Q.notna().sum() < window + 10:
+            _plot_placeholder(ax, "Anomaly Detection\nInsufficient days with flow")
             return
+        rolling = np.log(Q).rolling(window=window, center=True, min_periods=window // 2)
+        rolling_mean = np.exp(rolling.mean())
+        spread = np.exp(sigma * rolling.std())
+        upper_bound = rolling_mean * spread
+        lower_bound = rolling_mean / spread
 
-        Q = df[DISCHARGE_COL]
-
-        # Calculate rolling statistics
-        rolling_mean = Q.rolling(window=window, center=True).mean()
-        rolling_std = Q.rolling(window=window, center=True).std()
-
-        upper_bound = rolling_mean + sigma * rolling_std
-        lower_bound = rolling_mean - sigma * rolling_std
-        lower_bound = lower_bound.clip(lower=0)  # Can't be negative
-
-        # Identify anomalies
         anomalies_high = Q > upper_bound
         anomalies_low = Q < lower_bound
-        anomalies = anomalies_high | anomalies_low
-
-        n_anomalies = anomalies.sum()
-        pct_anomalies = 100 * n_anomalies / len(Q)
+        n_anomalies = (anomalies_high | anomalies_low).sum()
+        pct_anomalies = 100 * n_anomalies / Q.notna().sum()
 
         # Plot
-        ax.fill_between(df.index, lower_bound, upper_bound, color='lightblue',
-                       alpha=0.4, label=f'Mean +/- {sigma}sigma')
-        ax.plot(df.index, Q, color='steelblue', linewidth=0.8, alpha=0.7, label='Discharge')
-        ax.plot(df.index, rolling_mean, color='darkblue', linewidth=1.5, label=f'{window}-day Mean')
+        ax.fill_between(Q.index, lower_bound, upper_bound, color='lightblue', alpha=0.3,
+                        label=f'Usual range (±{sigma}σ of log flow)')
+        ax.plot(Q.index, Q, color='steelblue', linewidth=0.9, label='Discharge')
+        ax.plot(Q.index, rolling_mean, color='#e0b050', linewidth=1.3, label=f'{window}-day average')
+        _mark_dry_days(ax, df[DISCHARGE_COL])
 
         # Highlight anomalies
         if n_anomalies > 0:
-            ax.scatter(df.index[anomalies_high], Q[anomalies_high], color='red', s=20,
+            ax.scatter(Q.index[anomalies_high], Q[anomalies_high], color='red', s=20,
                       zorder=5, label=f'High Anomalies ({anomalies_high.sum()})')
-            ax.scatter(df.index[anomalies_low], Q[anomalies_low], color='orange', s=20,
+            ax.scatter(Q.index[anomalies_low], Q[anomalies_low], color='orange', s=20,
                       zorder=5, label=f'Low Anomalies ({anomalies_low.sum()})')
 
         # Formatting
-        ax.set_yscale('log')
+        _log_flow_axis(ax)
         ax.set_xlabel('Date')
         ax.set_ylabel('Discharge (cfs) [Log Scale]')
         ax.set_title(f'Anomaly Detection ({window}-day window, {sigma}sigma)\n{n_anomalies} anomalies ({pct_anomalies:.1f}%)', fontweight='bold')
         ax.legend(loc='upper right', fontsize=7)
         ax.grid(True, alpha=0.3, which='both')
-        ax.yaxis.set_major_formatter(mticker.ScalarFormatter())
-        ax.yaxis.get_major_formatter().set_scientific(False)
 
         plt.setp(ax.xaxis.get_majorticklabels(), rotation=45, ha='right')
 
@@ -1893,24 +1842,17 @@ def plot_cumulative_departure(ax, df_q: pd.DataFrame = None, config: Dict[str, A
 
         # Plot
         ax.fill_between(Q.index, 0, cum_departure_norm, where=positive_mask,
-                       color='steelblue', alpha=0.5, label='Above normal')
+                       color='steelblue', alpha=0.5, label='Surplus so far')
         ax.fill_between(Q.index, 0, cum_departure_norm, where=~positive_mask,
-                       color='darkorange', alpha=0.5, label='Below normal')
+                       color='darkorange', alpha=0.5, label='Deficit so far')
         ax.plot(Q.index, cum_departure_norm, color='black', linewidth=1)
         ax.axhline(0, color='black', linestyle='-', linewidth=1)
 
-        # Add trend line
-        x_numeric = np.arange(len(Q))
-        z = np.polyfit(x_numeric, cum_departure_norm.values, 1)
-        trend = np.poly1d(z)(x_numeric)
-        ax.plot(Q.index, trend, 'r--', linewidth=2,
-               label=f'Trend (slope: {z[0]*365:.1f}/year)')
-
         # Formatting
         ax.set_xlabel('Date')
-        ax.set_ylabel('Cumulative Departure (mean-flow-days)')
+        ax.set_ylabel('Cumulative Departure (days of mean flow)')
         date_range = f"{Q.index.min().year}-{Q.index.max().year}"
-        ax.set_title(f'Cumulative Departure from Mean Discharge\n{date_range} (Mean = {Q_mean:.0f} cfs)', fontweight='bold')
+        ax.set_title(f'Cumulative Departure from Mean Discharge\n{date_range}, mean {_number(Q_mean)} cfs. Rising = wetter than average', fontweight='bold')
         ax.legend(loc='best', fontsize=8)
         ax.grid(True, alpha=0.3)
 
@@ -2020,8 +1962,8 @@ def plot_spectral_analysis(ax, df_q: pd.DataFrame = None, config: Dict[str, Any]
         key_periods = [(365, 'Annual'), (182.5, 'Semi-annual'), (30, 'Monthly'), (7, 'Weekly')]
         for p, label in key_periods:
             ax.axvline(p, color='gray', linestyle='--', alpha=0.5)
-            ax.text(p, ax.get_ylim()[1] * 0.5, label, rotation=90, va='center',
-                   fontsize=7, color='gray')
+            ax.text(p, 0.02, f' {label}', rotation=90, va='bottom', ha='right',
+                    transform=ax.get_xaxis_transform(), fontsize=8, color='gray')
 
         # Highlight detected peaks
         if annual_period is not None:
@@ -2035,7 +1977,7 @@ def plot_spectral_analysis(ax, df_q: pd.DataFrame = None, config: Dict[str, Any]
         ax.set_xlabel('Period (days)')
         ax.set_ylabel('Power Spectral Density')
         ax.set_title(f'Spectral Analysis (FFT)\n{len(Q_daily)} days of data', fontweight='bold')
-        ax.legend(loc='upper right', fontsize=8)
+        ax.legend(loc='upper left', fontsize=8)
         ax.grid(True, alpha=0.3, which='both')
         ax.set_xlim(2, 1825)
 
@@ -2102,21 +2044,21 @@ def plot_reach_comparison(ax, df_upstream: pd.DataFrame = None, df_downstream: p
                         where=q_dn < q_up,
                         color='#d62728', alpha=0.15, label='Losing reach')
 
-        # Trend line on the gain
-        x_numeric = np.arange(len(gain))
-        mask = ~np.isnan(gain.values)
-        if mask.sum() > 10:
-            z = np.polyfit(x_numeric[mask], gain.values[mask], 1)
-            trend = np.poly1d(z)(x_numeric)
-            cfs_per_year = z[0] * 365.25
-            ax.plot(common_idx, trend, 'k--', linewidth=2,
-                    label=f'Gain trend ({cfs_per_year:+.1f} cfs/yr)')
+        # Judged on yearly means: thousands of daily values are not independent,
+        # and a part year would only reflect its season.
+        yearly = gain.groupby(gain.index.year)
+        whole = yearly.mean()[yearly.count() >= 350]
+        gain_note = f'mean gain {gain.mean():+,.0f} cfs'
+        if len(whole) >= 10:
+            fit = stats.linregress(whole.index, whole)
+            gain_note += (', no clear trend' if fit.pvalue >= 0.05
+                          else f', {fit.slope:+,.1f} cfs per year')
 
         # Formatting
         date_range = f"{common_idx.min().strftime('%Y')}-{common_idx.max().strftime('%Y')}"
         ax.set_xlabel('Date')
         ax.set_ylabel('Discharge (cfs)')
-        ax.set_title(f'Reach Comparison: {up_name} \u2192 {dn_name}\n{date_range}', fontweight='bold')
+        ax.set_title(f'Reach Comparison: {up_name} \u2192 {dn_name}\n{date_range}: {gain_note}', fontweight='bold')
         ax.legend(loc='upper right', fontsize=8)
         ax.grid(True, alpha=0.3)
         plt.setp(ax.xaxis.get_majorticklabels(), rotation=45, ha='right')
@@ -2162,28 +2104,17 @@ def plot_summer_low_flow_trend(ax, df_q: pd.DataFrame = None, config: Dict[str, 
             _plot_placeholder(ax, "Summer Low Flow\nNeed 1+ summer of data")
             return
 
-        # 7-day rolling minimum
-        df_summer = df_summer.copy()
-        df_summer['Q_7day'] = df_summer[DISCHARGE_COL].rolling(window=7, min_periods=7).min()
-
-        # Annual summer minimum
-        annual_summer_lows = df_summer['Q_7day'].resample('YE').min().dropna()
+        # Lowest 7-day average flow of each summer
+        annual_summer_lows = annual_n_day_low_flow(df_summer[DISCHARGE_COL], days=7)
 
         if len(annual_summer_lows) < 3:
             _plot_placeholder(ax, "Summer Low Flow\nNeed 3+ years")
             return
 
-        x_years = annual_summer_lows.index.year.values
+        x_years = annual_summer_lows.index.values
         y_vals = annual_summer_lows.values
 
-        # Trend
-        z = np.polyfit(x_years, y_vals, 1)
-        trend_x = np.linspace(x_years.min(), x_years.max(), 100)
-        trend_y = np.poly1d(z)(trend_x)
-        slope = z[0]
         y_mean = y_vals.mean()
-        epsilon = cfg.get('epsilon', 1e-10)
-        trend_pct = (slope * len(x_years)) / max(abs(y_mean), epsilon) * 100 if y_mean != 0 else 0
 
         # Color bars by value (red for very low)
         colors = ['#d62728' if v < y_mean * 0.5 else '#ff7f0e' if v < y_mean else '#2ca02c'
@@ -2192,27 +2123,27 @@ def plot_summer_low_flow_trend(ax, df_q: pd.DataFrame = None, config: Dict[str, 
         # Dynamic color legend — only show colors that appear
         from matplotlib.patches import Patch
         ax.bar(x_years, y_vals, color=colors, alpha=0.7, width=0.7)
-        ax.plot(trend_x, trend_y, 'k--', lw=2)
+        trend = _plot_year_trend(ax, x_years, y_vals, 'cfs')
 
-        legend_handles = []
+        legend_handles = ax.get_legend_handles_labels()[0]
         if '#2ca02c' in colors:
             legend_handles.append(Patch(facecolor='#2ca02c', alpha=0.7, label='Above avg'))
         if '#ff7f0e' in colors:
             legend_handles.append(Patch(facecolor='#ff7f0e', alpha=0.7, label='Below avg'))
         if '#d62728' in colors:
             legend_handles.append(Patch(facecolor='#d62728', alpha=0.7, label='< 50% of avg'))
-        legend_handles.append(plt.Line2D([], [], color='k', linestyle='--', lw=2, label=f'Trend ({trend_pct:+.1f}%)'))
 
-        # Annotate the minimum year
+        # Label the lowest year above its bar
         min_idx = np.argmin(y_vals)
-        ax.annotate(f'{y_vals[min_idx]:.0f} cfs',
-                    xy=(x_years[min_idx], y_vals[min_idx]),
-                    xytext=(0, -15), textcoords='offset points',
-                    ha='center', fontsize=8, fontweight='bold', color='#d62728')
+        if y_vals[min_idx] > 0:
+            ax.annotate(f'{_number(y_vals[min_idx])} cfs',
+                        xy=(x_years[min_idx], y_vals[min_idx]),
+                        xytext=(0, 4), textcoords='offset points',
+                        ha='center', fontsize=8, fontweight='bold')
 
         ax.set_xlabel('Year')
         ax.set_ylabel('Summer 7-Day Low Flow (cfs)')
-        ax.set_title(f'Summer (Jun-Sep) 7-Day Minimum Flow\n{x_years.min()}-{x_years.max()}',
+        ax.set_title(f'Summer (Jun-Sep) 7-Day Minimum Flow\n{x_years.min()}-{x_years.max()}: {trend}',
                      fontweight='bold')
         ax.legend(handles=legend_handles, loc='upper right', fontsize=8)
         ax.grid(True, alpha=0.3, axis='y')
@@ -2281,14 +2212,6 @@ def plot_reach_index(ax, df_upstream: pd.DataFrame = None, df_downstream: pd.Dat
 
         ax.axhline(0, color='black', linewidth=1)
 
-        # Trend line
-        x_numeric = np.arange(len(reach_idx))
-        z = np.polyfit(x_numeric, reach_idx.values, 1)
-        trend = np.poly1d(z)(x_numeric)
-        pct_per_year = z[0] * 12  # slope is per month, convert to per year
-        ax.plot(common_idx, trend, 'k--', linewidth=2,
-                label=f'Trend ({pct_per_year:+.1f}%/yr)')
-
         # Summary stats
         n_losing = losing.sum()
         n_total = len(reach_idx)
@@ -2301,7 +2224,7 @@ def plot_reach_index(ax, df_upstream: pd.DataFrame = None, df_downstream: pd.Dat
         date_range = f"{common_idx.min().strftime('%Y')}-{common_idx.max().strftime('%Y')}"
         ax.set_xlabel('Date')
         ax.set_ylabel('Reach Index (%)')
-        ax.set_title(f'Aquifer Contribution Index\n{date_range}', fontweight='bold')
+        ax.set_title(f'Gain or Loss Along the Reach, % of Upstream Flow\n{date_range}', fontweight='bold')
         ax.legend(loc='upper right', fontsize=8)
         ax.grid(True, alpha=0.3, axis='y')
         plt.setp(ax.xaxis.get_majorticklabels(), rotation=45, ha='right')
@@ -2401,8 +2324,8 @@ def plot_paired_annual_lows(ax, df_upstream: pd.DataFrame = None, df_downstream:
             if len(up_window) < 7 or len(dn_window) < 7:
                 continue
 
-            pf_7d = up_window.rolling(7, min_periods=7).min().min()
-            gs_7d = dn_window.rolling(7, min_periods=7).min().min()
+            pf_7d = n_day_mean_flow(up_window, 7).min()
+            gs_7d = n_day_mean_flow(dn_window, 7).min()
 
             if pd.notna(pf_7d) and pd.notna(gs_7d):
                 years.append(year)
@@ -2413,9 +2336,12 @@ def plot_paired_annual_lows(ax, df_upstream: pd.DataFrame = None, df_downstream:
             _plot_placeholder(ax, "Paired Annual Lows\nInsufficient window data")
             return
 
-        years = np.array(years)
-        pf_mins = np.array(pf_mins)
-        gs_mins = np.array(gs_mins)
+        # A year can hold several windows; keep its lowest flows
+        yearly = pd.DataFrame({'up': pf_mins, 'dn': gs_mins}).groupby(years).min()
+        if len(yearly) < 2:
+            _plot_placeholder(ax, "Paired Annual Lows\nNeed low-flow windows in 2+ years")
+            return
+        years, pf_mins, gs_mins = yearly.index.to_numpy(), yearly['up'].to_numpy(), yearly['dn'].to_numpy()
 
         # Grouped bars
         bar_width = 0.35
@@ -2426,19 +2352,17 @@ def plot_paired_annual_lows(ax, df_upstream: pd.DataFrame = None, df_downstream:
         bars_gs = ax.bar(x + bar_width/2, gs_mins, bar_width, color='darkorange',
                          alpha=0.8, label=f'{dn_name} 7d min', edgecolor='white')
 
-        # Trend line on downstream
-        z = np.polyfit(x, gs_mins, 1)
-        trend_y = np.poly1d(z)(x)
-        cfs_per_year = z[0]
-        ax.plot(x + bar_width/2, trend_y, 'k--', linewidth=2,
-                label=f'GS trend ({cfs_per_year:+.0f} cfs/yr)')
+        # The trend is over calendar years, not over window number
+        gap_trend = stats.linregress(years, gs_mins - pf_mins)
+        gap_note = ('no clear trend' if gap_trend.pvalue >= 0.05
+                    else f'{gap_trend.slope:+.1f} cfs per year')
 
         # Annotate aquifer contribution (gap between bars)
         for i in range(len(years)):
             gap = gs_mins[i] - pf_mins[i]
             mid_y = pf_mins[i] + gap / 2
-            ax.annotate(f'+{gap:.0f}', xy=(x[i], mid_y),
-                        ha='center', va='center', fontsize=7, color='#555555',
+            ax.annotate(f'{gap:+.0f}', xy=(x[i] + bar_width / 2, mid_y),
+                        ha='center', va='center', fontsize=7, color='white',
                         fontweight='bold')
 
         # Value labels on bars
@@ -2452,16 +2376,12 @@ def plot_paired_annual_lows(ax, df_upstream: pd.DataFrame = None, df_downstream:
         ax.set_xticklabels(years)
         ax.set_xlabel('Year')
         ax.set_ylabel('7-Day Minimum Flow (cfs)')
-        ax.set_title(f'Annual Low Flows During Low-Flow Window\n{up_name} (flat) vs {dn_name} (declining)',
+        ax.set_title(f'Lowest 7-Day Flow in Low-Flow Windows\nGain from {up_name} to {dn_name}: {gap_note}',
                      fontweight='bold')
         ax.legend(loc='upper right', fontsize=8)
         ax.grid(True, alpha=0.3, axis='y')
         ax.set_ylim(bottom=0)
-
-        # Subtitle annotation
-        ax.text(0.02, 0.95, 'Gap = aquifer contribution\n(shrinking over time)',
-                transform=ax.transAxes, fontsize=8, va='top',
-                bbox=dict(boxstyle='round,pad=0.3', fc='lightyellow', alpha=0.8))
+        ax.set_ylim(top=gs_mins.max() * 1.2)
 
     except Exception as e:
         logger.error(f"Paired annual lows error: {e}")
@@ -2538,9 +2458,9 @@ def plot_avista_window_comparison(ax, df_upstream: pd.DataFrame = None, df_downs
         ax.set_ylabel(f'{dn_name} Discharge (cfs)')
         ax.set_title(f'{dn_name} During First {COMPARE_DAYS} Days of Low-Flow Window\nEach year compared on equal footing',
                      fontweight='bold')
-        ax.legend(loc='upper right', fontsize=8)
+        ax.legend(loc='upper right', fontsize=7, ncol=1 + n_windows // 10)
         ax.grid(True, alpha=0.3)
-        ax.set_xlim(-0.5, COMPARE_DAYS - 0.5)
+        ax.set_xlim(-0.5, COMPARE_DAYS - 0.5 + 5 * (1 + n_windows // 10))
 
         # Reference line at 1000 cfs
         ax.axhline(1000, color='gray', linestyle=':', linewidth=1, alpha=0.7)
@@ -2677,7 +2597,7 @@ def plot_precip_response_comparison(ax, df_upstream: pd.DataFrame = None,
         ax: Matplotlib axis
         df_upstream: Post Falls discharge
         df_downstream: Greene St discharge
-        df_climate: Climate DataFrame with Precip_mm column (from Meteostat)
+        df_climate: Climate DataFrame with Precip_mm column (basin average)
         config: Optional configuration dict
     """
     cfg = {**DEFAULT_CONFIG, **(config or {})}
@@ -2697,7 +2617,7 @@ def plot_precip_response_comparison(ax, df_upstream: pd.DataFrame = None,
         q_dn = df_downstream[DISCHARGE_COL].resample('D').mean().dropna()
         precip = df_climate[PRECIP_COL].resample('D').sum().dropna()
 
-        # Normalize timezones — Meteostat is tz-naive, USGS is tz-aware UTC
+        # Normalize timezones — climate can be tz-naive, USGS is tz-aware UTC
         if precip.index.tz is None and q_up.index.tz is not None:
             precip.index = precip.index.tz_localize(q_up.index.tz)
         elif precip.index.tz is not None and q_up.index.tz is None:
@@ -2786,32 +2706,24 @@ def plot_precip_response_comparison(ax, df_upstream: pd.DataFrame = None,
         ax.bar(years, ratios, color=colors, alpha=0.8, width=0.6, edgecolor='white')
 
         # Trend line
-        x_norm = np.arange(len(years))
-        z = np.polyfit(x_norm, ratios, 1)
-        trend_y = np.poly1d(z)(x_norm)
-        ax.plot(years, trend_y, 'k--', linewidth=2, label='Trend')
+        trend = _plot_year_trend(ax, years, ratios, '')
 
         # Value labels
         for yr, r, n in zip(years, ratios, n_events_list):
-            ax.text(yr, r + 0.02, f'{r:.2f}\n({n})', ha='center', va='bottom',
+            ax.text(yr, max(r, 0) + 0.02, f'{r:.2f}\n({n})', ha='center', va='bottom',
                     fontsize=7, fontweight='bold')
 
         # Reference line at 1.0
         ax.axhline(1.0, color='gray', linestyle=':', linewidth=1, alpha=0.5)
-        ax.text(years[0] - 0.3, 1.02, 'Equal response', fontsize=7, color='gray')
 
         ax.set_xlabel('Year')
-        ax.set_ylabel('Pulse Propagation Ratio (GS rise / PF rise)')
-        ax.set_title('Summer (May-Sep) Precipitation→Discharge Response\nDeclining ratio = weakening aquifer contribution',
+        ax.set_ylabel('Downstream rise ÷ upstream rise')
+        ax.set_title(f'Summer (May-Sep) Rise After Rain, Downstream ÷ Upstream\n{years.min()}-{years.max()}: {trend}',
                      fontweight='bold')
         ax.legend(loc='upper right', fontsize=8)
         ax.grid(True, alpha=0.3, axis='y')
-        ax.set_ylim(bottom=0)
-
-        # Explain (n) values
-        ax.text(0.02, 0.05, '(n) = number of qualifying\nprecip events (≥2mm/day)',
-                transform=ax.transAxes, fontsize=7, va='bottom',
-                bbox=dict(boxstyle='round,pad=0.3', fc='white', alpha=0.8))
+        ax.set_ylim(min(ratios.min(), 0) * 1.1, max(ratios.max(), 1) * 1.3)
+        ax.set_xlabel('Year. In brackets: number of days with 2 mm of rain or more')
 
     except Exception as e:
         logger.error(f"Precip response comparison error: {e}")
@@ -2891,18 +2803,11 @@ def plot_summer_climate_context(ax, df_climate: pd.DataFrame = None,
 
         # Precip mean reference
         ax.axhline(precip_mean_in, color='#2196F3', linestyle=':', linewidth=1, alpha=0.5)
-        ax.text(years[0] - 0.4, precip_mean_in + 0.03, f'Avg: {precip_mean_in:.1f}"',
-                fontsize=7, color='#2196F3')
 
         # Temp line on secondary axis
         ax2 = ax.twinx()
         ax2.plot(years, temp_f, 'o-', color='#d62728', linewidth=2, markersize=6,
                  label='Mean Summer Temp')
-
-        # Temp value labels
-        for yr, t in zip(years, temp_f):
-            ax2.text(yr, t + 0.3, f'{t:.0f}°F', ha='center', va='bottom',
-                     fontsize=7, color='#d62728')
 
         ax2.set_ylabel('Mean Summer Temperature (°F)', color='#d62728')
         ax2.tick_params(axis='y', labelcolor='#d62728')
@@ -3034,14 +2939,6 @@ def plot_seasonal_gain_loss(ax, df_upstream: pd.DataFrame = None,
                      fontweight='bold')
         ax.legend(loc='upper right', fontsize=9)
         ax.grid(True, alpha=0.3, axis='y')
-
-        # Highlight summer change
-        summer_change = recent_means[2] - early_means[2]
-        if abs(summer_change) > 10:
-            ax.annotate(f'Summer: {summer_change:+.0f} cfs',
-                        xy=(2, recent_means[2]), xytext=(2.8, recent_means[2] - 100),
-                        fontsize=9, fontweight='bold', color='#d62728',
-                        arrowprops=dict(arrowstyle='->', color='#d62728', lw=1.5))
 
     except Exception as e:
         logger.error(f"Seasonal gain/loss error: {e}")
@@ -3179,225 +3076,363 @@ def plot_seasonal_gain_loss_annual(ax, df_upstream: pd.DataFrame = None,
         ax.legend(loc='upper left', fontsize=8, ncol=2)
         ax.grid(True, alpha=0.3, axis='y')
 
-        # Annotate summer trend
-        summer_vals = [m[summer_idx] for m in period_means]
-        if len(summer_vals) >= 2:
-            total_change = summer_vals[-1] - summer_vals[0]
-            if abs(total_change) > 10:
-                ax.annotate(f'Summer trend: {total_change:+.0f} cfs\n({periods[0][0]} → {periods[-1][0]})',
-                            xy=(summer_idx + (n_bars - 1) / 2 * bar_width + 0.1, summer_vals[-1]),
-                            xytext=(summer_idx + 0.8, min(summer_vals) - 80),
-                            fontsize=8, fontweight='bold', color='#d62728',
-                            arrowprops=dict(arrowstyle='->', color='#d62728', lw=1.5),
-                            bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.8))
-
     except Exception as e:
         logger.error(f"Seasonal gain/loss annual error: {e}")
         _plot_placeholder(ax, "Error plotting Seasonal Gain/Loss by Period")
 
 
 # ============================================================================
-# AVAILABLE PLOTS REGISTRY
+# PLOT REGISTRY - to add a plot, write its function and add one PlotSpec here
 # ============================================================================
 
-AVAILABLE_PLOTS = {
-    'anomaly': {
-        'function': plot_anomaly,
-        'description': 'Recent decade vs historical monthly averages (Q, T, P)',
-        'requires': ['df_merged'],
-        'default_size': (10, 6)
-    },
-    'hexbin_temp': {
-        'function': lambda ax, **kwargs: plot_hexbin(ax, x_col='Temp_C', y_col='Discharge_cfs',
-                                                     use_log_scale=True, add_counts=True, **kwargs),
-        'description': 'Discharge vs Temperature hexbin (log scale)',
-        'requires': ['df_merged', 'analysis_results'],
-        'default_size': (8, 6)
-    },
-    'lagged_precip': {
-        'function': plot_monthly_lagged_scatter,
-        'description': 'Monthly avg discharge vs lagged precipitation',
-        'requires': ['df_merged', 'analysis_results'],
-        'default_size': (8, 6)
-    },
-    'timeseries': {
-        'function': plot_timeseries,
-        'description': 'Recent discharge time series (log scale)',
-        'requires': ['df_q'],
-        'default_size': (10, 5)
-    },
-    'flow_duration': {
-        'function': plot_flow_duration,
-        'description': 'Flow duration curve',
-        'requires': ['df_q'],
-        'default_size': (8, 6)
-    },
-    'correlation_matrix': {
-        'function': plot_correlation_matrix,
-        'description': 'Correlation heatmap with significance',
-        'requires': ['df_merged', 'analysis_results'],
-        'default_size': (6, 5)
-    },
-    'monthly_boxplot': {
-        'function': plot_monthly_boxplot,
-        'description': 'Monthly discharge distribution boxplots',
-        'requires': ['df_q'],
-        'default_size': (10, 6)
-    },
-    'discharge_heatmap': {
-        'function': plot_discharge_heatmap,
-        'description': 'Discharge density vs day of year heatmap',
-        'requires': ['df_q'],
-        'default_size': (10, 6)
-    },
-    'temporal_heatmap': {
-        'function': plot_temporal_heatmap,
-        'description': '4-panel temporal discharge density (5/10/20yr + total)',
-        'requires': ['df_q'],
-        'default_size': (16, 12)
-    },
-    'precip_discharge': {
-        'function': plot_precip_discharge_overlay,
-        'description': 'Discharge with precipitation overlay (dual y-axis)',
-        'requires': ['df_q'],  # Can work with just df_q, enhanced with df_merged
-        'default_size': (14, 6)
-    },
-    'seasonal_scatter': {
-        'function': plot_seasonal_scatter,
-        'description': 'Discharge vs Temperature colored by season (winter/summer)',
-        'requires': ['df_merged'],
-        'default_size': (10, 6)
-    },
-    'low_flow_trend': {
-        'function': plot_low_flow_trend,
-        'description': 'Annual 7-day low flow with trend line',
-        'requires': ['df_q'],
-        'default_size': (12, 6)
-    },
-    'annual_trend': {
-        'function': plot_annual_trend,
-        'description': 'Annual mean discharge trend analysis',
-        'requires': ['df_q'],
-        'default_size': (12, 6)
-    },
-    'baseflow_separation': {
-        'function': plot_baseflow_separation,
-        'description': 'Baseflow separation using Lyne-Hollick digital filter',
-        'requires': ['df_q'],
-        'default_size': (14, 6)
-    },
-    'recession_curves': {
-        'function': plot_recession_curves,
-        'description': 'Recession curve analysis with exponential decay fit',
-        'requires': ['df_q'],
-        'default_size': (10, 6)
-    },
-    'double_mass_curve': {
-        'function': plot_double_mass_curve,
-        'description': 'Cumulative precipitation vs cumulative discharge',
-        'requires': ['df_merged'],
-        'default_size': (10, 8)
-    },
-    'rating_curve': {
-        'function': plot_rating_curve,
-        'description': 'Stage-discharge rating curve with power-law fit',
-        'requires': ['df_q'],
-        'default_size': (10, 8)
-    },
-    'flood_frequency': {
-        'function': plot_flood_frequency,
-        'description': 'Flood frequency analysis (Log-Pearson Type III)',
-        'requires': ['df_q'],
-        'default_size': (10, 8)
-    },
-    '7q10_analysis': {
-        'function': plot_7q10_analysis,
-        'description': '7Q10 low flow frequency analysis (log-normal)',
-        'requires': ['df_q'],
-        'default_size': (10, 8)
-    },
-    'lag_correlation': {
-        'function': plot_lag_correlation,
-        'description': 'Precipitation-discharge lag correlation (0-30 days)',
-        'requires': ['df_merged'],
-        'default_size': (12, 6)
-    },
-    'anomaly_detection': {
-        'function': plot_anomaly_detection,
-        'description': 'Anomaly detection with rolling mean +/- 2 sigma',
-        'requires': ['df_q'],
-        'default_size': (14, 6)
-    },
-    'cumulative_departure': {
-        'function': plot_cumulative_departure,
-        'description': 'Cumulative departure from mean discharge',
-        'requires': ['df_q'],
-        'default_size': (14, 6)
-    },
-    'spectral_analysis': {
-        'function': plot_spectral_analysis,
-        'description': 'FFT-based spectral analysis of discharge',
-        'requires': ['df_q'],
-        'default_size': (12, 8)
-    },
-    'reach_comparison': {
-        'function': plot_reach_comparison,
-        'description': 'Reach comparison: upstream vs downstream (gaining/losing)',
-        'requires': ['df_upstream', 'df_downstream'],
-        'default_size': (14, 6)
-    },
-    'summer_low_flow_trend': {
-        'function': plot_summer_low_flow_trend,
-        'description': 'Summer (Jun-Sep) 7-day minimum flow trend',
-        'requires': ['df_q'],
-        'default_size': (12, 6)
-    },
-    'reach_index': {
-        'function': plot_reach_index,
-        'description': 'Aquifer contribution index (% change upstream to downstream)',
-        'requires': ['df_upstream', 'df_downstream'],
-        'default_size': (14, 6)
-    },
-    'paired_annual_lows': {
-        'function': plot_paired_annual_lows,
-        'description': 'Paired 7-day lows during low-flow windows (upstream flat, downstream declining)',
-        'requires': ['df_upstream', 'df_downstream'],
-        'default_size': (12, 7)
-    },
-    'avista_window_comparison': {
-        'function': plot_avista_window_comparison,
-        'description': 'Downstream hydrographs overlaid across low-flow windows by year',
-        'requires': ['df_upstream', 'df_downstream'],
-        'default_size': (12, 7)
-    },
-    'threshold_exceedance': {
-        'function': plot_threshold_exceedance,
-        'description': 'Days below critical flow thresholds by year (stacked bars)',
-        'requires': ['df_q'],
-        'default_size': (12, 6)
-    },
-    'precip_response_comparison': {
-        'function': plot_precip_response_comparison,
-        'description': 'Precipitation pulse propagation ratio by year (requires climate data)',
-        'requires': ['df_upstream', 'df_downstream', 'df_climate'],
-        'default_size': (12, 7)
-    },
-    'summer_climate_context': {
-        'function': plot_summer_climate_context,
-        'description': 'Summer precip totals and mean temperature by year',
-        'requires': ['df_climate'],
-        'default_size': (12, 6)
-    },
-    'seasonal_gain_loss': {
-        'function': plot_seasonal_gain_loss,
-        'description': 'Seasonal reach gain/loss: early vs recent years',
-        'requires': ['df_upstream', 'df_downstream'],
-        'default_size': (10, 7)
-    },
-    'seasonal_gain_loss_annual': {
-        'function': plot_seasonal_gain_loss_annual,
-        'description': 'Seasonal reach gain/loss by 2-water-year periods (Oct-Sep)',
-        'requires': ['df_upstream', 'df_downstream'],
-        'default_size': (12, 7)
-    },
-}
+def _plot_temperature_hexbin(ax, **kwargs):
+    plot_hexbin(ax, x_col=columns.TEMPERATURE, y_col=columns.DISCHARGE,
+                use_log_scale=True, add_counts=False, **kwargs)
+
+
+PLOTS = index_specs([
+    PlotSpec(
+        key='timeseries',
+        name='Recent Time Series',
+        function=plot_timeseries,
+        description='Recent discharge time series (log scale)',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Flow behavior',),
+        default_size=(10, 5),
+    ),
+    PlotSpec(
+        key='flow_duration',
+        name='Flow Duration Curve',
+        function=plot_flow_duration,
+        description='Flow duration curve',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Flow behavior',),
+        default_size=(8, 6),
+    ),
+    PlotSpec(
+        key='monthly_boxplot',
+        name='Monthly Distribution',
+        function=plot_monthly_boxplot,
+        description='Monthly discharge distribution boxplots',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Flow behavior', 'Seasonality'),
+        default_size=(10, 6),
+    ),
+    PlotSpec(
+        key='discharge_heatmap',
+        name='Discharge Density Heatmap',
+        function=plot_discharge_heatmap,
+        description='Discharge density vs day of year heatmap',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Flow behavior',),
+        default_size=(10, 6),
+        min_years=3,
+    ),
+    PlotSpec(
+        key='temporal_heatmap',
+        name='Multi-Period Heatmaps',
+        function=plot_temporal_heatmap,
+        description='4-panel temporal discharge density (5/10/20yr + total)',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Flow behavior', 'Seasonality'),
+        default_size=(16, 12),
+        min_years=5,
+    ),
+    PlotSpec(
+        key='low_flow_trend',
+        name='7-Day Low Flow Trend',
+        function=plot_low_flow_trend,
+        description='Annual 7-day low flow with trend line',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Extremes / frequency',),
+        default_size=(12, 6),
+        min_years=4,
+    ),
+    PlotSpec(
+        key='summer_low_flow_trend',
+        name='Summer 7-Day Low Flow Trend',
+        function=plot_summer_low_flow_trend,
+        description='Summer (Jun-Sep) 7-day minimum flow trend',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Extremes / frequency',),
+        default_size=(12, 6),
+        min_years=4,
+    ),
+    PlotSpec(
+        key='annual_trend',
+        name='Annual Mean Trend',
+        function=plot_annual_trend,
+        description='Annual mean discharge trend analysis',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Flow behavior',),
+        default_size=(12, 6),
+        min_years=6,
+    ),
+    PlotSpec(
+        key='baseflow_separation',
+        name='Baseflow Separation',
+        function=plot_baseflow_separation,
+        description='Baseflow separation using Lyne-Hollick digital filter',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Advanced diagnostics',),
+        default_size=(14, 6),
+    ),
+    PlotSpec(
+        key='recession_curves',
+        name='Recession Curve Analysis',
+        function=plot_recession_curves,
+        description='Recession curve analysis with exponential decay fit',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Advanced diagnostics',),
+        default_size=(10, 6),
+    ),
+    PlotSpec(
+        key='flood_frequency',
+        name='Flood Frequency (Log-Pearson III)',
+        function=plot_flood_frequency,
+        description='Flood frequency analysis (Log-Pearson Type III)',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Extremes / frequency',),
+        default_size=(10, 8),
+        min_years=12,
+    ),
+    PlotSpec(
+        key='7q10_analysis',
+        name='7Q10 Low Flow Analysis',
+        function=plot_7q10_analysis,
+        description='7Q10 low flow frequency analysis (Log-Pearson Type III)',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Extremes / frequency',),
+        default_size=(10, 8),
+        min_years=12,
+    ),
+    PlotSpec(
+        key='anomaly_detection',
+        name='Anomaly Detection',
+        function=plot_anomaly_detection,
+        description='Days far outside the rolling 30-day range',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Extremes / frequency',),
+        default_size=(14, 6),
+    ),
+    PlotSpec(
+        key='cumulative_departure',
+        name='Cumulative Departure',
+        function=plot_cumulative_departure,
+        description='Cumulative departure from mean discharge',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Flow behavior',),
+        default_size=(14, 6),
+        min_years=3,
+    ),
+    PlotSpec(
+        key='spectral_analysis',
+        name='Spectral Analysis (FFT)',
+        function=plot_spectral_analysis,
+        description='FFT-based spectral analysis of discharge',
+        requires=('df_q',),
+        category='discharge',
+        purposes=('Advanced diagnostics',),
+        default_size=(12, 8),
+        min_years=3,
+    ),
+    PlotSpec(
+        key='anomaly',
+        name='Monthly Anomaly Analysis',
+        function=plot_anomaly,
+        description='Recent decade vs historical monthly averages (Q, T, P)',
+        requires=('df_merged',),
+        category='climate',
+        purposes=('Climate linkage',),
+        default_size=(10, 6),
+    ),
+    PlotSpec(
+        key='hexbin_temp',
+        name='Discharge vs Temperature',
+        function=_plot_temperature_hexbin,
+        description='Discharge vs Temperature hexbin (log scale)',
+        requires=('df_merged', 'analysis_results'),
+        category='climate',
+        purposes=('Climate linkage',),
+        default_size=(8, 6),
+    ),
+    PlotSpec(
+        key='lagged_precip',
+        name='Monthly Flow vs Precipitation',
+        function=plot_monthly_lagged_scatter,
+        description='Monthly mean flow vs monthly precipitation total',
+        requires=('df_merged', 'analysis_results'),
+        category='climate',
+        purposes=('Climate linkage',),
+        default_size=(8, 6),
+    ),
+    PlotSpec(
+        key='correlation_matrix',
+        name='Correlation Matrix',
+        function=plot_correlation_matrix,
+        description='Correlation heatmap with significance',
+        requires=('df_merged', 'analysis_results'),
+        category='climate',
+        purposes=('Climate linkage',),
+        default_size=(6, 5),
+    ),
+    PlotSpec(
+        key='precip_discharge',
+        name='Precipitation & Discharge Overlay',
+        function=plot_precip_discharge_overlay,
+        description='Discharge with precipitation overlay (dual y-axis)',
+        requires=('df_q',),
+        category='climate',
+        purposes=('Climate linkage',),
+        default_size=(14, 6),
+    ),
+    PlotSpec(
+        key='seasonal_scatter',
+        name='Seasonal Discharge Pattern',
+        function=plot_seasonal_scatter,
+        description='Discharge vs Temperature colored by season (winter/summer)',
+        requires=('df_merged',),
+        category='climate',
+        purposes=('Seasonality',),
+        default_size=(10, 6),
+    ),
+    PlotSpec(
+        key='double_mass_curve',
+        name='Double Mass Curve',
+        function=plot_double_mass_curve,
+        description='Cumulative precipitation vs cumulative discharge',
+        requires=('df_merged',),
+        category='climate',
+        purposes=('Climate linkage',),
+        default_size=(10, 8),
+        min_years=3,
+    ),
+    PlotSpec(
+        key='lag_correlation',
+        name='Response to Precipitation',
+        function=plot_lag_correlation,
+        description='How many days after precipitation the river rises',
+        requires=('df_merged',),
+        category='climate',
+        purposes=('Climate linkage',),
+        default_size=(12, 6),
+        min_years=2,
+    ),
+    PlotSpec(
+        key='rating_curve',
+        name='Stage-Discharge Rating Curve',
+        function=plot_rating_curve,
+        description='Stage-discharge rating curve with power-law fit',
+        requires=('df_q',),
+        category='stage',
+        purposes=('Stage / rating',),
+        default_size=(10, 8),
+    ),
+    PlotSpec(
+        key='reach_comparison',
+        name='Reach Comparison',
+        function=plot_reach_comparison,
+        description='Reach comparison: upstream vs downstream (gaining/losing)',
+        requires=('df_upstream', 'df_downstream'),
+        category='reach',
+        purposes=('Multi-site / reach',),
+        default_size=(14, 6),
+    ),
+    PlotSpec(
+        key='reach_index',
+        name='Gain or Loss, % of Flow',
+        function=plot_reach_index,
+        description='Gain or loss along the reach as a share of upstream flow',
+        requires=('df_upstream', 'df_downstream'),
+        category='reach',
+        purposes=('Multi-site / reach',),
+        default_size=(14, 6),
+    ),
+    PlotSpec(
+        key='paired_annual_lows',
+        name='Paired Annual Lows (Low-Flow Window)',
+        function=plot_paired_annual_lows,
+        description='Paired 7-day lows during low-flow windows (upstream flat, downstream declining)',
+        requires=('df_upstream', 'df_downstream'),
+        category='reach',
+        purposes=('Multi-site / reach',),
+        default_size=(12, 7),
+    ),
+    PlotSpec(
+        key='avista_window_comparison',
+        name='Low-Flow Window Hydrograph Overlay',
+        function=plot_avista_window_comparison,
+        description='Downstream hydrographs overlaid across low-flow windows by year',
+        requires=('df_upstream', 'df_downstream'),
+        category='reach',
+        purposes=('Multi-site / reach',),
+        default_size=(12, 7),
+    ),
+    PlotSpec(
+        key='threshold_exceedance',
+        name='Days Below Critical Thresholds',
+        function=plot_threshold_exceedance,
+        description='Days below critical flow thresholds by year (stacked bars)',
+        requires=('df_q',),
+        category='reach',
+        purposes=('Extremes / frequency',),
+        default_size=(12, 6),
+    ),
+    PlotSpec(
+        key='precip_response_comparison',
+        name='Precipitation Response Comparison',
+        function=plot_precip_response_comparison,
+        description='Precipitation pulse propagation ratio by year (requires climate data)',
+        requires=('df_upstream', 'df_downstream', 'df_climate'),
+        category='reach',
+        purposes=('Climate linkage',),
+        default_size=(12, 7),
+    ),
+    PlotSpec(
+        key='summer_climate_context',
+        name='Summer Climate Context',
+        function=plot_summer_climate_context,
+        description='Summer precip totals and mean temperature by year',
+        requires=('df_climate',),
+        category='reach',
+        purposes=('Climate linkage',),
+        default_size=(12, 6),
+    ),
+    PlotSpec(
+        key='seasonal_gain_loss',
+        name='Seasonal Reach Gain/Loss',
+        function=plot_seasonal_gain_loss,
+        description='Seasonal reach gain/loss: early vs recent years',
+        requires=('df_upstream', 'df_downstream'),
+        category='reach',
+        purposes=('Seasonality',),
+        default_size=(10, 7),
+    ),
+    PlotSpec(
+        key='seasonal_gain_loss_annual',
+        name='Seasonal Gain/Loss by Water-Year Period',
+        function=plot_seasonal_gain_loss_annual,
+        description='Seasonal reach gain/loss by 2-water-year periods (Oct-Sep)',
+        requires=('df_upstream', 'df_downstream'),
+        category='reach',
+        purposes=('Seasonality',),
+        default_size=(12, 7),
+    ),
+])
+
+# Kept for callers that use the older dict-of-dicts shape
+AVAILABLE_PLOTS = as_legacy_dict(PLOTS)

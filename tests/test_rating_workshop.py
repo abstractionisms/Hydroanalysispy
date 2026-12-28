@@ -1,8 +1,6 @@
 """Rating workshop sliders must move the equation and the curve."""
 import re
 
-import numpy as np
-import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from hydrology.app.page_modules.single_analysis import _snap_slider
@@ -55,7 +53,8 @@ def _chart_html(at) -> str:
             pages.append(srcdoc)
     if not pages:
         raise AssertionError("rating chart iframe missing")
-    return pages[-1]
+    # Plotly writes "·" as itself or as \\u00b7, depending on the JSON library installed
+    return re.sub(r"\\u([0-9a-fA-F]{4})", lambda code: chr(int(code[1], 16)), pages[-1])
 
 
 def _eq_text(bodies) -> str:
