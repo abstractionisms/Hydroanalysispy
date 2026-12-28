@@ -28,7 +28,8 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 from hydrology.data.usgs import fetch_discharge_data
-from hydrology.data.climate import fetch_climate_data
+from hydrology.data.climate import load_climate
+from hydrology.data.inventory import get_site_info
 from hydrology.visualization.plots import AVAILABLE_PLOTS
 
 
@@ -43,9 +44,6 @@ DOWNSTREAM_NAME = 'Greene St (12422000)'
 # Both gages from Oct 2017 only (common overlap period)
 START_DATE = '2017-10-01'
 
-# Spokane area coordinates for Meteostat climate data
-CLIMATE_LAT = 47.66
-CLIMATE_LON = -117.43
 
 # Plots to generate per individual gage (both gages)
 SINGLE_GAGE_PLOTS = [
@@ -234,14 +232,14 @@ def main():
     df_upstream = fetch_gage_data(UPSTREAM_GAGE, UPSTREAM_NAME, START_DATE, end_date)
     df_downstream = fetch_gage_data(DOWNSTREAM_GAGE, DOWNSTREAM_NAME, START_DATE, end_date)
 
-    # Fetch climate data (Meteostat)
-    print("\n--- Fetching Meteostat climate data ---")
+    # Fetch climate data (PRISM, basin average)
+    print("\n--- Fetching basin climate ---")
     try:
-        start_ts = pd.Timestamp(START_DATE)
-        end_ts = pd.Timestamp('today') if end_date == 'today' else pd.Timestamp(end_date)
-        df_climate = fetch_climate_data(CLIMATE_LAT, CLIMATE_LON, start_ts, end_ts,
-                                        include_temp=True, include_precip=True)
-        if df_climate is not None:
+        end_day = pd.Timestamp('today') if end_date == 'today' else pd.Timestamp(end_date)
+        gage = get_site_info(DOWNSTREAM_GAGE)
+        df_climate = load_climate(DOWNSTREAM_GAGE, gage['latitude'], gage['longitude'],
+                                  START_DATE, f"{end_day:%Y-%m-%d}").data
+        if not df_climate.empty:
             print(f"  Got {len(df_climate)} days of climate data")
         else:
             print("  WARNING: No climate data returned")

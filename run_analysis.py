@@ -36,7 +36,7 @@ PLOTS = [
     'discharge_heatmap',    # Discharge density vs day of year
     # 'temporal_heatmap',   # 4-panel temporal heatmap (5/10/20yr + total) - comment out if too big
 
-    # Climate-dependent plots (uncomment if Meteostat is working):
+    # Climate-dependent plots (uncomment if PRISM is working):
     # 'anomaly',            # Recent vs historical comparison
     # 'hexbin_temp',        # Discharge vs Temperature
     # 'lagged_precip',      # Discharge vs lagged precipitation

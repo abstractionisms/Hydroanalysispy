@@ -1,0 +1,47 @@
+name: Checks
+
+# Tests run on every pull request. Real gages are checked weekly, because the
+# agencies change their services without telling anyone.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 13 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest tests -q
+      - name: Is the saved full check for this version?
+        run: python -m scripts.loop --status || echo "::warning::The saved gage and page checks ran on older code. Run python -m scripts.loop before merging."
+
+  real-gages:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      API_USGS_PAT: ${{ secrets.API_USGS_PAT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m scripts.check_stations
+      - run: python -m scripts.check_ratings
+      - run: python -m scripts.check_sense
+      - run: python -m scripts.check_app

@@ -27,7 +27,7 @@ def test_summarize_flow_context_handles_empty_data():
 
 
 def test_summarize_recommendations_reflects_available_inputs():
-    cards = summarize_recommendations(has_stage=True, has_climate=True, record_years=11)
+    cards = summarize_recommendations(has_stage=True, record_years=11)
 
     values = {card.value for card in cards}
     assert "Use SPI" in values
