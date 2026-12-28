@@ -68,21 +68,22 @@ def lyne_hollick_filter(
         raise ValueError("passes must be >= 1")
 
     q = flow.values.astype(float)
-    quick = q.copy()
-    direction = 1
-    for _ in range(passes):
-        work = quick if direction == 1 else quick[::-1]
-        filtered = np.zeros_like(work)
+    base = q.copy()
+    for n in range(passes):
+        # Alternate forward and backward, each time filtering the baseflow
+        # left by the previous pass (Nathan & McMahon, 1990).
+        work = base if n % 2 == 0 else base[::-1]
+        quick = np.zeros_like(work)
         for i in range(1, len(work)):
-            filtered[i] = alpha * filtered[i - 1] + ((1 + alpha) / 2.0) * (work[i] - work[i - 1])
-            filtered[i] = min(max(filtered[i], 0.0), work[i])
-        quick = filtered if direction == 1 else filtered[::-1]
-        direction *= -1
+            quick[i] = alpha * quick[i - 1] + ((1 + alpha) / 2.0) * (work[i] - work[i - 1])
+            quick[i] = min(max(quick[i], 0.0), work[i])
+        remaining = work - quick
+        base = remaining if n % 2 == 0 else remaining[::-1]
 
     return _build_result(
         "lyne_hollick",
         flow,
-        q - quick,
+        base,
         {"alpha": alpha, "passes": float(passes)},
     )
 

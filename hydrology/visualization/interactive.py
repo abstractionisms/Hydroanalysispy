@@ -12,8 +12,9 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional
 
+from ..analysis.frequency import flood_quantile
 from ..core.logging_setup import get_logger
 
 logger = get_logger(__name__)
@@ -57,8 +58,7 @@ def _discharge_yaxis_layout(values, title: str = "Discharge (cfs)") -> dict:
             "title": title,
             "type": "log",
             "range": [log_lo, log_hi],
-            "tickformat": "~s",
-            "exponentformat": "power",
+            **_log_ticks(q_lo, q_hi),
         }
 
     # Typical moderate range: linear, data-driven
@@ -76,12 +76,22 @@ def _discharge_yaxis_layout(values, title: str = "Discharge (cfs)") -> dict:
     }
 
 
+def _log_ticks(low: float, high: float) -> dict:
+    """Axis settings for plain numbers on a log scale: 1-2-5 steps when few decades show."""
+    return {"tickformat": ",.6~g", "dtick": "D2" if high / max(low, 1e-9) < 200 else 1, "exponentformat": "none"}
+
+
+def _daily_with_gaps(series: pd.Series) -> pd.Series:
+    """Daily values with missing days kept empty, so a line does not bridge them."""
+    return series.dropna().resample("D").mean()
+
+
 def interactive_hydrograph(
     df_q: pd.DataFrame,
     df_hist: pd.DataFrame = None,
     discharge_col: str = 'Discharge_cfs',
     title: str = "Discharge Hydrograph",
-    show_percentile_bands: bool = True,
+    show_percentile_bands: bool = False,
     aggregation: str = "daily",
 ) -> go.Figure:
     """
@@ -105,11 +115,11 @@ def interactive_hydrograph(
         return apply_hydro_theme(fig)
 
     # Resample if requested
-    q_series = df_q[discharge_col].dropna()
+    q_series = _daily_with_gaps(df_q[discharge_col])
     if aggregation == "weekly":
-        q_series = q_series.resample('W').mean().dropna()
+        q_series = q_series.resample('W').mean()
     elif aggregation == "monthly":
-        q_series = q_series.resample('ME').mean().dropna()
+        q_series = q_series.resample('ME').mean()
 
     fig = go.Figure()
 
@@ -253,13 +263,6 @@ def interactive_fdc(
                     hovertemplate='Exceedance: %{x:.1f}%<br>Flow: %{y:,.0f} cfs<extra></extra>'
                 ))
 
-        fig.add_annotation(
-            text="Koehler (2025) enhanced FDC: color = dQ/dt",
-            xref="paper", yref="paper", x=0.98, y=0.02,
-            showarrow=False, font=dict(size=9, color="#8b9cb0"),
-            xanchor='right', yanchor='bottom'
-        )
-
     else:
         # Standard FDC
         fdc = flow_duration_curve(q)
@@ -280,22 +283,21 @@ def interactive_fdc(
 
     # Add reference lines for key percentiles (use same scale as curve)
     if not q.empty:
+        marks = []
         for pct, label in [(10, "Q10"), (50, "Q50"), (90, "Q90")]:
             q_val = float(np.percentile(q.values, 100 - pct))
             if q_val <= 0:
                 continue
-            fig.add_hline(
-                y=q_val,
-                line_dash="dash",
-                line_color="#8b9cb0",
-                annotation_text=f"{label}: {q_val:,.0f}",
-                annotation_position="right",
-                annotation_font_color="#8b9cb0",
-                line_width=1,
-                opacity=0.7,
-            )
+            fig.add_hline(y=q_val, line_dash="dash", line_color="#8b9cb0", line_width=1, opacity=0.7)
+            marks.append((label, q_val))
 
     yaxis = _discharge_yaxis_layout(y_for_scale)
+    for label, value in marks if not q.empty else []:
+        # On a log axis Plotly places annotations by exponent
+        fig.add_annotation(
+            xref="paper", x=0.99, xanchor="right", yanchor="bottom", showarrow=False,
+            y=np.log10(value) if yaxis["type"] == "log" else value,
+            text=f"{label}: {value:,.0f} cfs", font=dict(color="#c9d6e2", size=11))
     fig.update_layout(
         title=title,
         xaxis_title="Exceedance Probability (%)",
@@ -330,6 +332,7 @@ def interactive_comparison(
     colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd',
               '#8c564b', '#e377c2', '#7f7f7f']
 
+    shown = []
     for i, (label, df) in enumerate(site_data.items()):
         if df is None or df.empty:
             continue
@@ -339,8 +342,10 @@ def interactive_comparison(
             continue
 
         color = colors[i % len(colors)]
+        daily = _daily_with_gaps(df[col])
+        shown.append(daily[daily > 0])
         fig.add_trace(go.Scatter(
-            x=df.index, y=df[col],
+            x=daily.index, y=daily.where(daily > 0),
             mode='lines', name=label,
             line=dict(color=color, width=2),
             hovertemplate=f'{label}<br>%{{x|%Y-%m-%d}}<br>%{{y:,.0f}} cfs<extra></extra>'
@@ -354,6 +359,9 @@ def interactive_comparison(
         height=450,
         hovermode='x unified',
     )
+    values = pd.concat(shown) if shown else pd.Series(dtype=float)
+    if not values.empty:
+        fig.update_yaxes(**_log_ticks(values.min(), values.max()))
 
     return apply_hydro_theme(fig)
 
@@ -438,93 +446,310 @@ def raster_hydrograph(
     return apply_hydro_theme(fig)
 
 
-def percentile_bands_hydrograph(
-    df_q: pd.DataFrame,
-    discharge_col: str = 'Discharge_cfs',
-    title: str = "Percentile Bands Hydrograph",
-    current_year: int = None,
-) -> go.Figure:
+DRY, USUAL, WET = "rgba(253,191,111,0.30)", "rgba(215,225,235,0.26)", "rgba(116,194,255,0.30)"
+FLOW_COLOR, RAIN_COLOR, SNOW_COLOR = "#5ff0dc", "#7db4ff", "#d9b8ff"
+
+
+def _range_bands(fig, x, usual: pd.DataFrame, floor: Optional[float], unit: str, row: int):
+    """Dry, usual, and wet ranges with the median, in one panel."""
+    usual = usual.clip(lower=floor)
+    for low, high, color, name in [("p10", "p25", DRY, "Drier than usual (10-25%)"), ("p25", "p75", USUAL, "Usual range (25-75%)"),
+                                   ("p75", "p90", WET, "Wetter than usual (75-90%)")]:
+        fig.add_trace(go.Scatter(x=x, y=usual[low], mode="lines", line=dict(width=0), hoverinfo="skip",
+                                 showlegend=False), row=row, col=1)
+        fig.add_trace(go.Scatter(x=x, y=usual[high], mode="lines", line=dict(width=0), hoverinfo="skip",
+                                 fill="tonexty", fillcolor=color, name=name, showlegend=row == 1), row=row, col=1)
+    fig.add_trace(go.Scatter(x=x, y=usual["p50"], mode="lines", name="Median",
+                             line=dict(color="#aebccb", width=1.2, dash="dash"), showlegend=row == 1,
+                             hovertemplate="Median: %{y:,.4~r} " + unit + "<extra></extra>"), row=row, col=1)
+
+
+def water_year_figure(flow: pd.DataFrame, precip: Optional[pd.DataFrame], year: int,
+                      snow: Optional[pd.DataFrame] = None) -> go.Figure:
     """
-    Percentile rainbow bands showing where current year sits relative to
-    the historical record.
+    One water year against the usual range: daily flow, precipitation since October 1, and mountain snow.
 
-    Bands: 10th, 25th, 50th, 75th, 90th percentiles by day-of-year.
-    Current year's data overlaid as a bold line.
+    ``flow``, ``precip`` and ``snow`` are tables from seasonal_context.by_water_year().
     """
-    if df_q is None or df_q.empty or discharge_col not in df_q.columns:
-        fig = go.Figure()
-        fig.add_annotation(text="No data available", xref="paper", yref="paper",
-                          x=0.5, y=0.5, showarrow=False, font=dict(size=16, color="#9bb4c8"))
-        return apply_hydro_theme(fig)
+    from ..analysis.seasonal_context import day_date, usual_flow, usual_total
 
-    q = df_q[discharge_col].dropna()
-    if current_year is None:
-        current_year = q.index.max().year
+    has_precip = precip is not None and year in precip
+    has_snow = snow is not None and year in snow
+    titles = ["Daily flow (cfs)"] + ["Precipitation since October 1 (mm)"] * has_precip + ["Water held in mountain snow (mm)"] * has_snow
+    rows = len(titles)
+    fig = make_subplots(
+        rows=rows, cols=1, shared_xaxes=True, vertical_spacing=0.09 if rows < 3 else 0.07,
+        row_heights={1: None, 2: [0.62, 0.38], 3: [0.46, 0.27, 0.27]}[rows], subplot_titles=titles,
+    )
+    dates = [day_date(day, year) for day in flow.index]
+    _log_or_linear_flow(fig, dates, flow[year], usual_flow(flow, year), year)
 
-    df_work = pd.DataFrame({'q': q, 'doy': q.index.dayofyear, 'year': q.index.year})
+    def panel(row, values, usual, color, name):
+        if usual is not None:
+            _range_bands(fig, dates, usual, 0.0, "mm", row)
+        fig.add_trace(go.Scatter(
+            x=dates[:len(values)], y=values, mode="lines", name=name, showlegend=False,
+            line=dict(color=color, width=2.4), hovertemplate=f"{year}: %{{y:,.0f}} mm<extra></extra>"), row=row, col=1)
+        fig.update_yaxes(rangemode="tozero", row=row, col=1)
 
-    hist = df_work[df_work['year'] != current_year]
-    if len(hist) < 365:
-        fig = go.Figure()
-        fig.add_annotation(text="Insufficient historical data for percentile bands",
-                          xref="paper", yref="paper", x=0.5, y=0.5, showarrow=False,
-                          font=dict(size=16, color="#9bb4c8"))
-        return apply_hydro_theme(fig)
+    if has_precip:
+        panel(2, precip[year].loc[:precip[year].last_valid_index()].cumsum(), usual_total(precip, year), RAIN_COLOR, "Precipitation")
+    if has_snow:
+        panel(rows, snow[year].loc[:snow[year].last_valid_index()], usual_flow(snow, year), SNOW_COLOR, "Snow")
+    fig.update_xaxes(tickformat="%b", dtick="M2", tickangle=0, hoverformat="%b %d", range=[dates[0], dates[-1]])
+    fig.update_layout(height={1: 420, 2: 600, 3: 760}[rows], hovermode="x unified")
+    fig = apply_hydro_theme(fig)
+    fig.update_layout(legend=dict(orientation="h", y=-0.06, x=0, yanchor="top"), margin=dict(l=52, r=12, t=40, b=10))
+    return fig
 
-    pcts = hist.groupby('doy')['q'].quantile([0.10, 0.25, 0.50, 0.75, 0.90]).unstack()
-    pcts.columns = ['p10', 'p25', 'p50', 'p75', 'p90']
 
-    doys = pcts.index.tolist()
+def _log_or_linear_flow(fig, dates, this_year: pd.Series, usual: Optional[pd.DataFrame], year: int) -> None:
+    """The flow panel, on a log axis when flow spans more than a factor of 20."""
+    shown = np.concatenate([this_year.to_numpy(), [] if usual is None else usual.to_numpy().ravel()])
+    floor = _flow_axis(fig, shown)
+    if usual is not None:
+        _range_bands(fig, dates, usual, floor, "cfs", 1)
+    fig.add_trace(go.Scatter(
+        x=dates, y=this_year.clip(lower=floor), customdata=this_year, mode="lines",
+        name=f"Water year {year}", line=dict(color=FLOW_COLOR, width=2.4),
+        hovertemplate=f"{year}: %{{customdata:,.4~r}} cfs<extra></extra>"), row=1, col=1)
+
+
+def _flow_axis(fig, shown: np.ndarray) -> Optional[float]:
+    """
+    Set the first panel's flow axis. Returns the lowest value a log axis can
+    show, where dry days are drawn, or None on a linear axis.
+    """
+    positive = shown[shown > 0]
+    if positive.size == 0 or positive.max() / positive.min() < 20:
+        fig.update_yaxes(rangemode="tozero", tickformat=",", row=1, col=1)
+        return None
+    floor = positive.min() / 1.6
+    fig.update_yaxes(type="log", range=[np.log10(floor), np.log10(positive.max() * 1.2)],
+                     **_log_ticks(floor, positive.max()), row=1, col=1)
+    return floor
+
+
+def similar_years_figure(flow: pd.DataFrame, found) -> go.Figure:
+    """
+    This year up to a day, then what its most similar years did next.
+
+    Args:
+        flow: Table from seasonal_context.by_water_year()
+        found: Result of similar_years.find_similar()
+    """
+    from ..analysis.seasonal_context import day_date
+
+    fig = make_subplots(rows=2, cols=1, vertical_spacing=0.16, row_heights=[0.66, 0.34], subplot_titles=[
+        "Flow (cfs, weekly average)", "Flow after that day, share of usual"])
+    dates = [day_date(day, found.year) for day in flow.index]
+    # Weekly averages, or seven daily lines cannot be told apart
+    smooth = flow.rolling(7, center=True, min_periods=1).mean().where(flow.notna())
+    now, after = found.day, dates[found.day - 1:]
+    so_far, middle = smooth[found.year].loc[:now], flow.drop(columns=found.year).median(axis=1).rolling(15, center=True, min_periods=1).mean()
+    ended = found.actual is not None
+    lines = {year: smooth[year].loc[now:] for year in found.years}
+    floor = _flow_axis(fig, np.concatenate([so_far, middle, *lines.values(), smooth[found.year] if ended else []]))
+
+    def line(x, values, name, color, width, **style):
+        fig.add_trace(go.Scatter(
+            x=x, y=values.clip(lower=floor), customdata=values, mode="lines", name=name,
+            line=dict(color=color, width=width, dash=style.pop("dash", None)),
+            hovertemplate=f"{name}: %{{customdata:,.4~r}} cfs<extra></extra>", **style), row=1, col=1)
+
+    line(dates, middle, "Median of all years", "#aebccb", 1.4, dash="dash")
+    order = found.rest.sort_values(ascending=False)
+    for i, year in enumerate(found.years):
+        line(after, lines[year], str(year), _more_or_less(found.rest[year]), 1.3, opacity=0.75, showlegend=False)
+    line(dates[:now], so_far, f"Water year {found.year}", FLOW_COLOR, 2.8)
+    if ended:
+        line(after, smooth[found.year].loc[now:], f"What {found.year} then did", FLOW_COLOR, 2.2, dash="dot")
+    fig.add_vline(x=dates[now - 1], line=dict(color="#aebccb", width=1), row=1, col=1)
+
+    names = [str(year) for year in order.index]
+    values, colors = list(order), [_more_or_less(share) for share in order]
+    if ended:
+        names, values, colors = [*names, f"<b>{found.year}</b>"], [*values, found.actual], [*colors, FLOW_COLOR]
+    text = ["#0b1524"] * len(values)  # dark on light bars, and white by day through palette.themed
+    fig.add_trace(go.Bar(x=names, y=values, marker_color=colors, showlegend=False, text=[f"{v:.0%}" for v in values],
+                         textposition="inside", insidetextanchor="end", textangle=0, textfont=dict(color=text), hovertemplate="%{x}: %{y:.0%} of usual<extra></extra>"), row=2, col=1)
+    fig.add_hline(y=1, line=dict(color="#aebccb", width=1.2, dash="dash"), row=2, col=1)
+    fig.update_yaxes(tickformat=".0%", range=[0, max(1.0, *values) * 1.08], row=2, col=1)
+    fig.update_xaxes(type="category", row=2, col=1)
+    fig.update_xaxes(tickformat="%b", dtick="M2", tickangle=0, hoverformat="%b %d", range=[dates[0], dates[-1]], row=1, col=1)
+    fig.update_layout(height=640, hovermode="closest")
+    fig = apply_hydro_theme(fig)
+    fig.update_layout(legend=dict(orientation="h", y=-0.07, x=0, yanchor="top"), margin=dict(l=52, r=12, t=40, b=10))
+    return fig
+
+
+def _more_or_less(share: float) -> str:
+    """Blue for more water than usual, orange for less."""
+    return "#74c2ff" if share >= 1 else "#fdbf6f"
+
+
+def record_strip(summaries: Dict[str, pd.DataFrame], chosen) -> go.Figure:
+    """
+    A gage's whole record at a glance, one mark per water year.
+
+    One gage: bars show how wet each year was. Several gages: rows of cells show
+    where they overlap. Gray marks are years with days missing; years outside
+    the chosen period are dimmed.
+    """
+    fig = go.Figure()
+    several = len(summaries) > 1
+    for name, summary in summaries.items():
+        inside = (summary.index >= chosen[0]) & (summary.index <= chosen[1])
+        whole = summary["complete"]
+        rank = summary["mean"].where(whole).rank(pct=True)
+        color = [("#74c2ff" if r > 0.75 else "#fdbf6f" if r <= 0.25 else "#c3d0dc") if ok and pd.notna(r) else "#5d7185"
+                 for r, ok in zip(rank, whole)]
+        hover = [_year_hover(*row) for row in zip(summary.index, summary["mean"], summary["share"])]
+        fig.add_trace(go.Bar(
+            x=summary.index, y=(summary["share"] > 0).astype(float) * 0.8 if several else summary["mean"],
+            width=0.8, marker=dict(color=color, opacity=np.where(inside, 1.0, 0.28)),
+            hovertext=hover, hovertemplate="%{hovertext}<extra>" + (name if several else "") + "</extra>",
+            showlegend=False,
+        ))
+    if several:
+        for i, trace in enumerate(fig.data):
+            trace.base = [len(fig.data) - 1 - i] * len(trace.x)
+        fig.update_yaxes(tickvals=[len(fig.data) - 1 - i + 0.4 for i in range(len(fig.data))], ticktext=list(summaries),
+                         range=[-0.15, len(fig.data)])
+    fig.update_layout(barmode="overlay", bargap=0)
+    fig = apply_hydro_theme(fig)
+    fig.update_yaxes(visible=several, showgrid=False)
+    fig.update_xaxes(showgrid=False, tickformat="d")
+    fig.update_layout(height=70 + 26 * len(summaries) if several else 120, margin=dict(l=4, r=4, t=6, b=22),
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    return fig
+
+
+def _year_hover(year, mean, share) -> str:
+    if not share > 0:
+        return f"Water year {year}<br>no data"
+    return f"Water year {year}<br>mean {mean:,.0f} cfs, {share:.0%} of days"
+
+
+def period_figure(first: pd.DataFrame, second: pd.DataFrame, first_name: str, second_name: str) -> go.Figure:
+    """
+    A usual year in each of two periods, and how much each month changed.
+
+    Tables come from seasonal_context.by_water_year().
+    """
+    from ..analysis.seasonal_context import day_date
+
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=False, vertical_spacing=0.14, row_heights=[0.62, 0.38],
+                        subplot_titles=["Median flow (cfs)",
+                                        "Change in mean monthly flow"])
+    dates = [day_date(day, 2001) for day in range(1, 366)]
+    curves = []
+    for table, name, color, shade in [(first, first_name, "#fdbf6f", "rgba(253,191,111,0.22)"),
+                                      (second, second_name, "#74c2ff", "rgba(116,194,255,0.22)")]:
+        smooth = table.quantile([0.25, 0.5, 0.75], axis=1).T.rolling(15, center=True, min_periods=1).mean()
+        curves.append(smooth)
+        for q in (0.25, 0.75):
+            fig.add_trace(go.Scatter(x=dates, y=smooth[q].clip(lower=1e-3), mode="lines", line=dict(width=0), hoverinfo="skip",
+                                     fill="tonexty" if q == 0.75 else None, fillcolor=shade, showlegend=False), row=1, col=1)
+        fig.add_trace(go.Scatter(x=dates, y=smooth[0.5].clip(lower=1e-3), mode="lines", name=name, line=dict(color=color, width=2.4),
+                                 hovertemplate="%{y:,.4~r} cfs<extra>" + name + "</extra>"), row=1, col=1)
+    shown = np.concatenate([c.to_numpy().ravel() for c in curves])
+    shown = shown[shown > 0]
+    if shown.size and shown.max() / shown.min() >= 20:
+        fig.update_yaxes(type="log", range=[np.log10(shown.min() / 1.4), np.log10(shown.max() * 1.3)],
+                         **_log_ticks(shown.min(), shown.max()), row=1, col=1)
+    change = monthly_change(first, second)
+    fig.add_trace(go.Bar(
+        x=change.index, y=change, marker_color=np.where(change >= 0, "#74c2ff", "#e8651a"), showlegend=False,
+        hovertemplate="%{x}: %{y:+.0%}<extra></extra>"), row=2, col=1)
+    fig.update_yaxes(tickformat="+.0%", zeroline=True, row=2, col=1)
+    fig.update_xaxes(tickformat="%b", dtick="M2", tickangle=0, hoverformat="%b %d", row=1, col=1)
+    fig.update_layout(height=600, hovermode="x unified")
+    fig = apply_hydro_theme(fig)
+    fig.update_layout(legend=dict(orientation="h", y=-0.08, x=0, yanchor="top"), margin=dict(l=52, r=12, t=40, b=10))
+    return fig
+
+
+def monthly_change(first: pd.DataFrame, second: pd.DataFrame) -> pd.Series:
+    """Mean flow of each month in the second period over the first, minus 1, October first."""
+    from ..analysis.seasonal_context import day_date
+
+    months = [day_date(day, 2001).strftime("%b") for day in first.index]
+    means = [table.mean(axis=1).groupby(months, sort=False).mean() for table in (first, second)]
+    return (means[1] / means[0].where(means[0] > 0) - 1).replace([np.inf, -np.inf], np.nan)
+
+
+def interactive_reach(upstream: pd.Series, downstream: pd.Series, upstream_name: str, downstream_name: str) -> go.Figure:
+    """Flow at both ends of a reach, and the gain or loss between them on the same days."""
+    paired = pd.concat({"up": upstream, "down": downstream}, axis=1).dropna().resample("D").mean()
+    gain = paired["down"] - paired["up"]
+    smooth = gain.rolling(30, center=True, min_periods=15).mean()
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.09, row_heights=[0.55, 0.45],
+                        subplot_titles=["Daily flow (cfs)", "Gain or loss, 30-day average (cfs)"])
+    for column, name, color in [("up", upstream_name, "#74c2ff"), ("down", downstream_name, "#fdbf6f")]:
+        fig.add_trace(go.Scatter(x=paired.index, y=paired[column].where(paired[column] > 0), mode="lines", name=name,
+                                 line=dict(color=color, width=1.4),
+                                 hovertemplate="%{y:,.4~r} cfs<extra></extra>"), row=1, col=1)
+    for part, name, color in [(smooth.clip(lower=0), "Gain", "rgba(116,194,255,0.55)"),
+                              (smooth.clip(upper=0), "Loss", "rgba(232,101,26,0.65)")]:
+        fig.add_trace(go.Scatter(x=smooth.index, y=part, mode="lines", line=dict(width=0), fill="tozeroy",
+                                 fillcolor=color, name=name, hoverinfo="skip"), row=2, col=1)
+    fig.add_trace(go.Scatter(x=smooth.index, y=smooth, mode="lines", line=dict(color="#e7eef7", width=0.8),
+                             showlegend=False, hovertemplate="%{y:+,.0f} cfs<extra></extra>"), row=2, col=1)
+    flowing = paired.to_numpy()[paired.to_numpy() > 0]
+    if flowing.size:
+        fig.update_yaxes(type="log", **_log_ticks(flowing.min(), flowing.max()), row=1, col=1)
+    fig.update_yaxes(tickformat=",", row=2, col=1)
+    fig.update_xaxes(hoverformat="%b %d, %Y")
+    fig.update_layout(height=600, hovermode="x unified")
+    fig = apply_hydro_theme(fig)
+    fig.update_layout(legend=dict(orientation="h", y=-0.08, x=0, yanchor="top"), margin=dict(l=52, r=12, t=40, b=10))
+    return fig
+
+
+def _trimmed(series: pd.Series) -> pd.Series:
+    """Without the empty start and end. Gaps inside stay gaps."""
+    return series.loc[series.first_valid_index():series.last_valid_index()]
+
+
+def drought_figure(runoff: pd.Series, precip: Optional[pd.Series], months: int) -> go.Figure:
+    """Standardized precipitation above standardized flow, so a delay between them is visible."""
+    panels = [] if precip is None else [(_trimmed(precip), "Precipitation (SPI)")]
+    panels.append((_trimmed(runoff), "River flow (SRI)"))
+    fig = make_subplots(rows=len(panels), cols=1, shared_xaxes=True, vertical_spacing=0.1,
+                        subplot_titles=[f"{name}, {months}-month" for _, name in panels])
+    for row, (index, _) in enumerate(panels, start=1):
+        for part, color, name in [(index.clip(lower=0), "rgba(116,194,255,0.6)", "Wetter than usual"),
+                                  (index.clip(upper=0), "rgba(232,101,26,0.7)", "Drier than usual")]:
+            fig.add_trace(go.Scatter(x=index.index, y=part, mode="lines", line=dict(width=0), fill="tozeroy",
+                                     fillcolor=color, name=name, showlegend=row == 1, hoverinfo="skip"), row=row, col=1)
+        fig.add_trace(go.Scatter(x=index.index, y=index, mode="lines", line=dict(color="#e7eef7", width=0.8),
+                                 showlegend=False, hovertemplate="%{y:+.1f}<extra></extra>"), row=row, col=1)
+        fig.add_hline(y=-1.3, line=dict(color="#fdbf6f", width=1, dash="dot"), row=row, col=1)
+        fig.update_yaxes(range=[-3.2, 3.2], tickvals=[-2, -1, 0, 1, 2], row=row, col=1)
+    fig.update_xaxes(hoverformat="%b %Y")
+    fig.update_layout(height=290 * len(panels) + 60, hovermode="x unified")
+    fig = apply_hydro_theme(fig)
+    fig.update_layout(legend=dict(orientation="h", y=-0.08, x=0, yanchor="top"), margin=dict(l=52, r=12, t=40, b=10))
+    return fig
+
+
+def peaks_figure(peaks: pd.DataFrame, used) -> go.Figure:
+    """Every annual peak by water year. Peaks left out of the fit are gray."""
+    from ..core import columns
 
     fig = go.Figure()
-
-    # 10-90th band
-    fig.add_trace(go.Scatter(
-        x=doys + doys[::-1],
-        y=pcts['p90'].tolist() + pcts['p10'].tolist()[::-1],
-        fill='toself', fillcolor='rgba(100, 149, 237, 0.1)',
-        line=dict(width=0), name='10-90th', hoverinfo='skip'
-    ))
-
-    # 25-75th band
-    fig.add_trace(go.Scatter(
-        x=doys + doys[::-1],
-        y=pcts['p75'].tolist() + pcts['p25'].tolist()[::-1],
-        fill='toself', fillcolor='rgba(100, 149, 237, 0.25)',
-        line=dict(width=0), name='25-75th', hoverinfo='skip'
-    ))
-
-    # Median
-    fig.add_trace(go.Scatter(
-        x=doys, y=pcts['p50'].tolist(),
-        mode='lines', name='Median',
-        line=dict(color='rgba(100, 149, 237, 0.6)', width=1.5, dash='dash'),
-        hovertemplate='Day %{x}<br>Median: %{y:,.0f} cfs<extra></extra>'
-    ))
-
-    # Current year
-    current = df_work[df_work['year'] == current_year].sort_values('doy')
-    if not current.empty:
-        fig.add_trace(go.Scatter(
-            x=current['doy'].tolist(), y=current['q'].tolist(),
-            mode='lines', name=f'{current_year}',
-            line=dict(color='#d62728', width=2.5),
-            hovertemplate=f'{current_year} Day %{{x}}<br>%{{y:,.0f}} cfs<extra></extra>'
-        ))
-
-    month_starts = [1, 32, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335]
-    month_labels = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-                    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-
-    fig.update_layout(
-        title=title,
-        xaxis=dict(title="Day of Year", tickvals=month_starts, ticktext=month_labels),
-        yaxis=dict(title="Discharge (cfs)", type="log"),
-        height=450,
-        hovermode='x unified',
-    )
-
-    return apply_hydro_theme(fig)
+    peaks = peaks[peaks[columns.PEAK_DISCHARGE] > 0].sort_values("water_year")
+    is_used = peaks["water_year"].isin(set(used))
+    for part, name, color in [(peaks[is_used], "In the estimate", "#74c2ff"), (peaks[~is_used], "Left out", "#5d7185")]:
+        if len(part):
+            fig.add_trace(go.Bar(x=part["water_year"], y=part[columns.PEAK_DISCHARGE], name=name, marker_color=color,
+                                 hovertemplate="%{x}: %{y:,.0f} cfs<extra>" + name + "</extra>"))
+    fig.update_layout(height=230, barmode="overlay", bargap=0.15)
+    fig.update_yaxes(title="Annual peak (cfs)", tickformat="~s")
+    fig = apply_hydro_theme(fig)
+    fig.update_layout(legend=dict(orientation="h", y=-0.16, x=0, yanchor="top"), margin=dict(l=52, r=12, t=10, b=10))
+    return fig
 
 
 def interactive_return_period(
@@ -561,27 +786,7 @@ def interactive_return_period(
     rp_range = np.linspace(1.01, 500, 300)
 
     for i, (name, fit) in enumerate(fitted.items()):
-        quantiles = []
-        for rp in rp_range:
-            p = 1 / rp
-            if name == 'lp3':
-                from hydrology.analysis.frequency import _lp3_quantile
-                q = _lp3_quantile(fit.params, p)
-            elif name == 'gev':
-                from scipy import stats as sp_stats
-                q = sp_stats.genextreme.ppf(1 - p, *fit.params)
-            elif name == 'gumbel':
-                from scipy import stats as sp_stats
-                q = sp_stats.gumbel_r.ppf(1 - p, *fit.params)
-            elif name == 'lognormal':
-                from scipy import stats as sp_stats
-                q = sp_stats.lognorm.ppf(1 - p, *fit.params)
-            elif name == 'pearson3':
-                from scipy import stats as sp_stats
-                q = sp_stats.pearson3.ppf(1 - p, *fit.params)
-            else:
-                continue
-            quantiles.append(q)
+        quantiles = flood_quantile(fit, 1 / rp_range)
 
         color = colors[i % len(colors)]
         aic_label = f" (AIC={fit.aic:.0f})" if np.isfinite(fit.aic) else ""
@@ -599,8 +804,8 @@ def interactive_return_period(
             fig.add_trace(go.Scatter(
                 x=list(rp_ci['return_period']) + list(rp_ci['return_period'][::-1]),
                 y=list(rp_ci['upper_ci']) + list(rp_ci['lower_ci'][::-1]),
-                fill='toself', fillcolor='rgba(31, 119, 180, 0.12)',
-                line=dict(width=0), name='95% CI',
+                mode='lines', fill='toself', fillcolor='rgba(116, 194, 255, 0.18)',
+                line=dict(width=0), name='95% range of the best fit',
                 hoverinfo='skip',
             ))
 
@@ -610,23 +815,17 @@ def interactive_return_period(
         yaxis_title="Peak Discharge (cfs)",
         yaxis_type="log",
         xaxis=dict(
-            type="linear",
-            range=[0, 105],
-            tickmode="array",
-            tickvals=[2, 5, 10, 25, 50, 100],
-            ticktext=["2", "5", "10", "25", "50", "100"],
+            type="linear", range=[0, 105], tickmode="array",
+            tickvals=[2, 5, 10, 25, 50, 100], ticktext=["2", "5", "10", "25", "50", "100"],
         ),
         height=500,
         hovermode='closest',
     )
-
-    for rp in [10, 50, 100]:
-        fig.add_vline(
-            x=rp, line_dash="dot", line_color="#8b9cb0",
-            line_width=0.5, opacity=0.7,
-            annotation_text=f"{rp}-yr", annotation_position="top",
-            annotation_font_color="#8b9cb0",
-        )
+    if observed is not None and not observed.empty:
+        # The fitted curves plunge below the smallest peak, which hides the rest
+        low = float(observed["flow_cfs"].min()) * 0.7
+        high = max(float(observed["flow_cfs"].max()), *(float(flood_quantile(fit, 0.01)) for fit in fitted.values())) * 1.5
+        fig.update_yaxes(range=[np.log10(low), np.log10(high)], **_log_ticks(low, high))
 
     return apply_hydro_theme(fig)
 
@@ -726,6 +925,7 @@ def baseflow_waterfall(
             totals=dict(marker=dict(color="#ff7f0e")),
             texttemplate="%{y:,.0f}",
             textposition="outside",
+            showlegend=False,
             hovertemplate="%{x}<br>%{y:,.0f} cfs<extra></extra>",
         ),
         row=1, col=1,
@@ -780,7 +980,6 @@ def baseflow_waterfall(
     )
 
     fig.update_layout(
-        title=dict(text=title, font=dict(size=14)),
         height=650,
         showlegend=True,
     )
@@ -791,6 +990,73 @@ def baseflow_waterfall(
     fig.update_yaxes(title_text="Baseflow Index", range=[0, 1], row=2, col=1)
 
     return apply_hydro_theme(fig)
+
+
+MEASUREMENT_YEARS = 20
+
+
+def rating_check_figure(measurements: pd.DataFrame, rating, fit: Optional[Dict[str, Any]] = None) -> go.Figure:
+    """
+    Hand-measured flows on today's rating, and how far each lies from it over time.
+
+    Args:
+        measurements: Result of data.ratings.field_measurements()
+        rating: OfficialRating
+        fit: Result of analysis.ratings.fit_recent(), drawn when given
+    """
+    from ..analysis.ratings import GRADE_ERROR, RECENT, departures, usable
+    from ..analysis.stage_discharge import predict_rating_discharge
+    from ..core import columns
+
+    shown = measurements[measurements[columns.DISCHARGE] > 0]
+    shown = shown[shown.index >= shown.index.max() - pd.DateOffset(years=MEASUREMENT_YEARS)]
+    recent = usable(shown).tail(RECENT)
+    older = shown[~shown.index.isin(recent.index)]
+    fig = make_subplots(rows=2, cols=1, vertical_spacing=0.13, row_heights=[0.6, 0.4], subplot_titles=[
+        "Stage (ft) and flow (cfs)", "Measured flow against the rating, no shift"])
+
+    def notes(part):
+        words = [" · ".join(str(word) for word in pair if pd.notna(word)) for pair in zip(part["quality"], part["condition"])]
+        return [f"{day:%b %d, %Y}" + (f"<br>{text}" if text else "") for day, text in zip(part.index, words)]
+
+    table = rating.table[rating.table["flow_cfs"] > 0]
+    # The table can run far above anything seen here
+    top = shown[columns.STAGE].max() + 0.15 * max(np.ptp(shown[columns.STAGE]), 1)
+    table = table[table["stage_ft"] <= top]
+    for part, name, color, size in [(older, "Earlier", "#5d7185", 5), (recent, f"Latest {len(recent)}", FLOW_COLOR, 8)]:
+        if part.empty:
+            continue
+        fig.add_trace(go.Scatter(
+            x=part[columns.DISCHARGE], y=part[columns.STAGE], mode="markers", name=name, legendgroup=name,
+            marker=dict(color=color, size=size), customdata=notes(part),
+            hovertemplate="%{customdata}<br>%{y:.2f} ft, %{x:,.4~r} cfs<extra></extra>"), row=1, col=1)
+        gap = departures(part, rating)
+        error = part["quality"].map(GRADE_ERROR).fillna(GRADE_ERROR["Fair"]) / 100
+        fig.add_trace(go.Scatter(
+            x=part.index, y=gap, mode="markers", showlegend=False, legendgroup=name, marker=dict(color=color, size=size),
+            error_y=dict(array=error, thickness=1, width=0, color=color), customdata=notes(part),
+            hovertemplate="%{customdata}<br>%{y:+.0%} from the unshifted rating<extra></extra>"), row=2, col=1)
+    fig.add_trace(go.Scatter(x=table["flow_cfs"], y=table["stage_ft"], mode="lines", name=f"USGS rating {rating.number}, shifted for today",
+                             line=dict(color="#fdbf6f", width=2.4),
+                             hovertemplate="%{y:.2f} ft, %{x:,.4~r} cfs<extra>USGS rating</extra>"), row=1, col=1)
+    if fit:
+        stage = np.linspace(recent[columns.STAGE].min(), recent[columns.STAGE].max(), 100)
+        fig.add_trace(go.Scatter(x=predict_rating_discharge(stage, fit["A"], fit["B"], fit["H0"]), y=stage, mode="lines",
+                                 name=f"Curve through the latest {len(recent)}", line=dict(color="#d9b8ff", width=2, dash="dash"),
+                                 hovertemplate="%{y:.2f} ft, %{x:,.4~r} cfs<extra>Fitted</extra>"), row=1, col=1)
+
+    low, high = shown[columns.DISCHARGE].min() / 1.4, shown[columns.DISCHARGE].max() * 1.4
+    fig.update_xaxes(type="log", range=[np.log10(low), np.log10(high)], **_log_ticks(low, high), row=1, col=1)
+    fig.update_yaxes(range=[shown[columns.STAGE].min() - 0.1 * (top - shown[columns.STAGE].min()), top], row=1, col=1)
+    fig.add_hline(y=0, line=dict(color="#fdbf6f", width=1.6), row=2, col=1)
+    fig.add_vline(x=rating.since, line=dict(color="#aebccb", width=1, dash="dot"), row=2, col=1)
+    reach = float(np.nanquantile(departures(shown, rating).abs(), 0.95)) if len(shown) else 0.2
+    reach = min(max(1.25 * reach, 0.2), 1.0) if np.isfinite(reach) else 0.2
+    fig.update_yaxes(tickformat="+.0%", range=[-reach, reach], row=2, col=1)
+    fig.update_layout(height=700, hovermode="closest")
+    fig = apply_hydro_theme(fig)
+    fig.update_layout(legend=dict(orientation="h", y=-0.07, x=0, yanchor="top"), margin=dict(l=52, r=12, t=40, b=10))
+    return fig
 
 
 def interactive_rating_curve(
@@ -1116,21 +1382,19 @@ def apply_hydro_theme(fig: "go.Figure") -> "go.Figure":
     try:
         fig.update_layout(
             font=dict(
-                family="Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif",
+                family="Sora, system-ui, -apple-system, Segoe UI, Roboto, sans-serif",
                 size=12,
                 color="#e7eef7",
             ),
-            paper_bgcolor="rgba(16, 28, 46, 0.85)",
-            plot_bgcolor="rgba(10, 21, 36, 0.6)",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
             legend=dict(
                 orientation="h",
                 yanchor="top",
                 y=-0.22,
                 xanchor="left",
                 x=0,
-                bgcolor="rgba(16,28,46,0.55)",
-                bordercolor="rgba(78,205,196,0.25)",
-                borderwidth=1,
+                bgcolor="rgba(0,0,0,0)",
                 font=dict(size=11, color="#e7eef7"),
             ),
             margin=dict(l=60, r=24, t=48, b=96),
@@ -1147,6 +1411,7 @@ def apply_hydro_theme(fig: "go.Figure") -> "go.Figure":
             zerolinecolor="rgba(139, 156, 176, 0.55)",
             title_font_color="#e7eef7",
             tickfont_color="#8b9cb0",
+            automargin=True,
         )
         for ann in fig.layout.annotations or []:
             current = str(ann.font.color).lower() if ann.font and ann.font.color else ""
